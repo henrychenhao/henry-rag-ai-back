@@ -9,12 +9,14 @@
             <result property="fileName" column="file_name" />
             <result property="url" column="url" />
             <result property="vectorId" column="vector_id" />
+            <result property="chunkStrategy" column="chunk_strategy" />
+            <result property="chunkCount" column="chunk_count" />
             <result property="createTime" column="create_time" />
             <result property="updateTime" column="update_time" />
     </resultMap>
 
     <sql id="Base_Column_List">
-        id,file_name,url,vector_id,create_time,update_time
+        id,file_name,url,vector_id,chunk_strategy,chunk_count,create_time,update_time
     </sql>
     <select id="findByFileNameContaining" resultType="com.henry.rag.entity.AliOssFile">
         SELECT * FROM ali_oss_file

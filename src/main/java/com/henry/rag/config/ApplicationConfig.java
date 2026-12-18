@@ -7,7 +7,6 @@ import com.henry.rag.transformer.ClassSectionTransformer;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.messages.Message;
-import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -26,15 +25,6 @@ public class ApplicationConfig implements WebMvcConfigurer {
 
     @Autowired
     private JwtTokenUserInterceptor jwtTokenUserInterceptor;
-
-    /**
-     * ETL中的DocumentTransformer的实现，将文本数据源转换为多个分割段落
-     * @return
-     */
-    @Bean
-    public TokenTextSplitter tokenTextSplitter() {
-        return new TokenTextSplitter();
-    }
 
     /**
      * 名单类文档的班级标题感知改写器：入库前给每行数据打上所属班级前缀，

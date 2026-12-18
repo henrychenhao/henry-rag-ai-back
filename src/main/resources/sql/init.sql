@@ -49,6 +49,8 @@ CREATE TABLE `ali_oss_file` (
                                 `file_name` VARCHAR(255) COMMENT '文件名',
                                 `url` VARCHAR(500) COMMENT '链接地址',
                                 `vector_id` TEXT COMMENT '该文件分割出的多段向量文本ID',
+                                `chunk_strategy` VARCHAR(32) NULL COMMENT '分片策略（枚举名）',
+                                `chunk_count` INT NULL COMMENT '分片数量',
                                 `create_time` TIMESTAMP NULL DEFAULT NULL COMMENT '创建时间',
                                 `update_time` TIMESTAMP NULL DEFAULT NULL COMMENT '更新时间',
                                 PRIMARY KEY (`id`)
