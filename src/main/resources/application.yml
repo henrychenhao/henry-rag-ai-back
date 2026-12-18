@@ -52,8 +52,10 @@ spring:
 aliyun:
   alioss:
     endpoint: oss-cn-beijing.aliyuncs.com
-    access-key-id: ${alioss.access-key-id}
-    access-key-secret: ${alioss.access-key-secret}
+    # 密钥来源：application-dev.yml（本地文件，已 gitignore），与环境变量无关，
+    # 从 Dock/Finder 启动的 IDEA 也能读到
+    access-key-id: ${henry.alioss.access-key-id}
+    access-key-secret: ${henry.alioss.access-key-secret}
     bucket-name: henrychenoss
 
 henry:
