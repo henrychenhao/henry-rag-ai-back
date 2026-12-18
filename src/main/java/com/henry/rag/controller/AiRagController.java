@@ -107,7 +107,7 @@ public class AiRagController {
                 .advisors(QuestionAnswerAdvisor
                         .builder(vectorStore)
                         .searchRequest(
-                                SearchRequest.builder().query(message).similarityThreshold(0.1).topK(10).build()
+                                SearchRequest.builder().query(message).similarityThreshold(0.1).topK(20).build()
                         )
                         .build())
                 .stream()// 流式方式
