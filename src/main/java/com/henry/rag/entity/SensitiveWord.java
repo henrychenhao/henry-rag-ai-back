@@ -1,7 +1,6 @@
 package com.henry.rag.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
-import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -16,7 +15,8 @@ public class SensitiveWord {
     /**
      * id
      */
-    @TableId
+    /** 自增主键，必须显式 AUTO，否则 MP 默认雪花 ID 超出 int 范围导致新增失败 */
+    @TableId(type = IdType.AUTO)
     private Integer id;
 
     /**

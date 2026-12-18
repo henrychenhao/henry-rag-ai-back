@@ -21,7 +21,9 @@ package com.henry.rag.controller;
 import com.henry.rag.annotation.Loggable;
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.context.BaseContext;
+import com.henry.rag.entity.SensitiveWord;
 import com.henry.rag.service.ChatSessionService;
+import com.henry.rag.service.SensitiveWordService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.extern.slf4j.Slf4j;
@@ -38,6 +40,7 @@ import reactor.core.publisher.Flux;
 
 import java.io.IOException;
 import java.time.LocalDate;
+import java.util.Optional;
 @Tag(name = "AiRagController", description = "Rag接口")
 @Slf4j
 @RestController
@@ -48,6 +51,7 @@ public class AiRagController {
     ChatClient chatClient;
     VectorStore vectorStore;
     ChatSessionService chatSessionService;
+    SensitiveWordService sensitiveWordService;
 
     /** Redis 对话记忆的 key 前缀，与用户 ID 拼接后实现按会话隔离 */
     private static final String SESSION_CONVERSATION_PREFIX = "session-";
@@ -67,7 +71,8 @@ public class AiRagController {
 
 
     public AiRagController(ChatModel  chatModel, ChatMemory chatMemory,
-                           VectorStore vectorStore, ChatSessionService chatSessionService) {
+                           VectorStore vectorStore, ChatSessionService chatSessionService,
+                           SensitiveWordService sensitiveWordService) {
         this.chatClient = ChatClient.builder(chatModel)
                 // 隐式
                 .defaultSystem(DEFAULT_SYSTEM_PROMPT)
@@ -78,6 +83,7 @@ public class AiRagController {
                 .build();
         this.vectorStore=vectorStore;
         this.chatSessionService=chatSessionService;
+        this.sensitiveWordService=sensitiveWordService;
     }
 
     @Operation(summary = "rag post", description = "Rag对话接口POST版本，sessionId 用于会话隔离与历史落库")
@@ -96,6 +102,17 @@ public class AiRagController {
         boolean sessionValid = sessionId != null && chatSessionService.isValidOwner(sessionId, userId);
         if (sessionValid) {
             chatSessionService.saveMessage(sessionId, ROLE_USER, message);
+        }
+
+        // 敏感词拦截：命中启用状态的敏感词直接返回提示，不进 LLM、不写 Redis 对话记忆；
+        // 拦截回复仅存 MySQL 展示历史留审计，文案与 /chat/stream 口径一致
+        Optional<SensitiveWord> hit = sensitiveWordService.findFirstHit(message);
+        if (hit.isPresent()) {
+            String blockReply = "包含敏感词:" + hit.get().getWord();
+            if (sessionValid) {
+                chatSessionService.saveMessage(sessionId, ROLE_ASSISTANT, blockReply);
+            }
+            return Flux.just(blockReply);
         }
 
         // 收集流式回答，流结束（完成/取消/异常）后统一落库，异常中断也保留已生成的部分

@@ -36,6 +36,15 @@ public class SensitiveWordController {
     @PostMapping("/add")
     public BaseResponse addSensitiveWord(@RequestBody SensitiveWord sensitiveWord) {
         log.info("新增敏感词：{}", sensitiveWord);
+        // 空值防御 + strip 归一化：与 existsByWord 的查询口径一致，防止「 带空格的重复词 」绕过去重
+        String word = sensitiveWord.getWord() == null ? "" : sensitiveWord.getWord().strip();
+        if (word.isEmpty()) {
+            return ResultUtils.error("敏感词内容不能为空");
+        }
+        sensitiveWord.setWord(word);
+        if (sensitiveWordService.existsByWord(word)) {
+            return ResultUtils.error("敏感词已存在：" + word);
+        }
         sensitiveWord.setStatus("1");
         sensitiveWord.setCreatedAt(LocalDate.now().toString());
         sensitiveWord.setUpdatedAt(LocalDate.now().toString());
@@ -73,7 +82,6 @@ public class SensitiveWordController {
     public BaseResponse<IPage<SensitiveWord>> getSensitiveWordPage(@RequestParam("page") int page, @RequestParam("size") int size) {
         Page<SensitiveWord> pageParam = new Page<>(page, size);
         Page<SensitiveWord> page1 = sensitiveWordService.page(pageParam);
-        page1.setTotal(page1.getRecords().size());
         return ResultUtils.success(page1);
     }
 

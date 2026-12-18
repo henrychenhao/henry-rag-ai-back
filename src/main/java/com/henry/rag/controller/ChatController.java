@@ -22,8 +22,7 @@ import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
-import java.util.List;
-import java.util.Map;
+import java.util.Optional;
 
 
 /**
@@ -65,12 +64,10 @@ public class ChatController {
     @Loggable("message")
     public Flux<String> streamRagChat(@RequestParam(value = "message", defaultValue = "你好" ) String message,
                                       @RequestParam(value = "prompt", defaultValue = "你是一名AI助手，致力于帮助人们解决问题.") String prompt){
-        List<SensitiveWord> list = sensitiveWordService.list();
-
-        for(SensitiveWord sensitiveWord: list){
-            if (message.contains(sensitiveWord.getWord())){
-                return Flux.just("包含敏感词:" + sensitiveWord.getWord());
-            }
+        // 敏感词拦截：只检查启用状态的敏感词，命中直接返回提示，不进 LLM（与 /ai/rag 口径一致）
+        Optional<SensitiveWord> hit = sensitiveWordService.findFirstHit(message);
+        if (hit.isPresent()) {
+            return Flux.just("包含敏感词:" + hit.get().getWord());
         }
 
         Long userId = BaseContext.getCurrentId();

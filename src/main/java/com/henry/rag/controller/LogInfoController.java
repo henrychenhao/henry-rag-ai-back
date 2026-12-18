@@ -48,7 +48,6 @@ public class LogInfoController {
             queryWrapper.like("request_params", requestParams);
         }
         Page<LogInfo> result = logInfoService.page(pageParam, queryWrapper);
-        result.setTotal(result.getRecords().size());
         return ResultUtils.success(result);
     }
 

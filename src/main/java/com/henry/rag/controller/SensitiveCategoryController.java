@@ -66,7 +66,6 @@ public class SensitiveCategoryController {
                                                        @RequestParam(value = "size", defaultValue = "10") int size) {
         Page<SensitiveCategory> pageParam = new Page<>(page, size);
         Page<SensitiveCategory> pages = sensitiveCategoryService.page(pageParam);
-        pages.setTotal(pages.getRecords().size());
         return ResultUtils.success(pages);
     }
 
