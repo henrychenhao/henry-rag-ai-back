@@ -21,6 +21,7 @@ package com.henry.rag.controller;
 import com.henry.rag.annotation.Loggable;
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.context.BaseContext;
+import com.henry.rag.service.ChatSessionService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.extern.slf4j.Slf4j;
@@ -46,6 +47,14 @@ public class AiRagController {
     // 对话代理
     ChatClient chatClient;
     VectorStore vectorStore;
+    ChatSessionService chatSessionService;
+
+    /** Redis 对话记忆的 key 前缀，与用户 ID 拼接后实现按会话隔离 */
+    private static final String SESSION_CONVERSATION_PREFIX = "session-";
+
+    private static final String ROLE_ASSISTANT = "assistant";
+
+    private static final String ROLE_USER = "user";
 
     private static final String DEFAULT_SYSTEM_PROMPT = """
                         你是「Henry RAG」知识库系统的智能问答助手，专注于基于用户上传的知识库文档提供准确、可靠的信息支持。
@@ -58,7 +67,7 @@ public class AiRagController {
 
 
     public AiRagController(ChatModel  chatModel, ChatMemory chatMemory,
-                           VectorStore vectorStore) {
+                           VectorStore vectorStore, ChatSessionService chatSessionService) {
         this.chatClient = ChatClient.builder(chatModel)
                 // 隐式
                 .defaultSystem(DEFAULT_SYSTEM_PROMPT)
@@ -68,18 +77,33 @@ public class AiRagController {
                 )
                 .build();
         this.vectorStore=vectorStore;
+        this.chatSessionService=chatSessionService;
     }
 
-    @Operation(summary = "rag post", description = "Rag对话接口POST版本")
+    @Operation(summary = "rag post", description = "Rag对话接口POST版本，sessionId 用于会话隔离与历史落库")
     @PostMapping(value = "/rag" )
     @Loggable
-    public Flux<String> generatePost(@RequestParam(value = "message", defaultValue = "你好") String message) throws IOException {
+    public Flux<String> generatePost(@RequestParam(value = "message", defaultValue = "你好") String message,
+                                     @RequestParam(value = "sessionId", required = false) Long sessionId) throws IOException {
 
         Long userId = BaseContext.getCurrentId();
+        // 会话隔离：有 sessionId 则按会话存记忆，否则退化为按用户存（兼容旧调用）
+        String conversationId = sessionId != null
+                ? SESSION_CONVERSATION_PREFIX + sessionId
+                : String.valueOf(userId);
+
+        // 用户提问落库（会话归属校验通过才存，防越权写）
+        boolean sessionValid = sessionId != null && chatSessionService.isValidOwner(sessionId, userId);
+        if (sessionValid) {
+            chatSessionService.saveMessage(sessionId, ROLE_USER, message);
+        }
+
+        // 收集流式回答，流结束（完成/取消/异常）后统一落库，异常中断也保留已生成的部分
+        StringBuilder answerCollector = new StringBuilder();
         return  chatClient.prompt()
                 .user(message)
                 .system(a -> a.param("current_data", LocalDate.now().toString()))
-                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, userId))
+                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                 .advisors(QuestionAnswerAdvisor
                         .builder(vectorStore)
                         .searchRequest(
@@ -87,7 +111,14 @@ public class AiRagController {
                         )
                         .build())
                 .stream()// 流式方式
-                .content();
+                .content()
+                .doOnNext(answerCollector::append)
+                .doFinally(signal -> {
+                    String answer = answerCollector.toString();
+                    if (sessionValid && !answer.isBlank()) {
+                        chatSessionService.saveMessage(sessionId, ROLE_ASSISTANT, answer);
+                    }
+                });
     }
 }
 
