@@ -21,12 +21,9 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.document.Document;
-import org.springframework.ai.reader.TextReader;
 import org.springframework.ai.reader.tika.TikaDocumentReader;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.ai.vectorstore.VectorStore;
-import org.springframework.ai.vectorstore.milvus.MilvusVectorStore;
-import org.springframework.ai.vectorstore.observation.VectorStoreObservationContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.Resource;
 import org.springframework.web.bind.annotation.*;
@@ -53,9 +50,6 @@ public class KnowledgeController {
     @Autowired
     private TokenTextSplitter tokenTextSplitter;
 
-
-
-
     @Autowired
     private AliOssFileService aliOssFileService;
     
@@ -81,9 +75,7 @@ public class KnowledgeController {
 
         // 上传文件
         for (MultipartFile file : files) {
-
             // 上传OSS
-
             try {
                 // 原文件名
                 String originalFilename = file.getOriginalFilename();
@@ -98,8 +90,6 @@ public class KnowledgeController {
                 Resource resource = file.getResource();
                 TikaDocumentReader reader = new TikaDocumentReader(resource);
                 List<Document> documents = reader.read();
-
-
 
                 //documents.forEach(document -> {document.getMetadata().put("source",originalFilename)});
                  // 2. 分词
@@ -153,8 +143,4 @@ public class KnowledgeController {
     public BaseResponse downloadFiles(@RequestParam List<Long> ids){
         return aliOssFileService.downloadFiles(ids);
     }
-
-
-
-
 }

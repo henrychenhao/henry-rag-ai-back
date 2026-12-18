@@ -17,45 +17,26 @@
 
 package com.henry.rag.controller;
 
-import com.alibaba.cloud.ai.dashscope.rerank.DashScopeRerankModel;
-import com.alibaba.cloud.ai.model.RerankModel;
+
 import com.henry.rag.annotation.Loggable;
 import com.henry.rag.common.ApplicationConstant;
-import com.henry.rag.common.ErrorCode;
 import com.henry.rag.context.BaseContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.client.advisor.PromptChatMemoryAdvisor;
 import org.springframework.ai.chat.client.advisor.SimpleLoggerAdvisor;
-import org.springframework.ai.chat.client.advisor.api.Advisor;
 import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.model.ChatModel;
-import org.springframework.ai.chat.model.ChatResponse;
-import org.springframework.ai.chat.prompt.PromptTemplate;
-import org.springframework.ai.document.Document;
-import org.springframework.ai.rag.advisor.RetrievalAugmentationAdvisor;
-import org.springframework.ai.rag.generation.augmentation.ContextualQueryAugmenter;
-import org.springframework.ai.rag.preretrieval.query.transformation.RewriteQueryTransformer;
-import org.springframework.ai.rag.retrieval.search.VectorStoreDocumentRetriever;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
-import org.springframework.ai.vectorstore.filter.Filter;
-import org.springframework.ai.vectorstore.milvus.MilvusVectorStore;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.jackson.JsonObjectSerializer;
-import org.springframework.core.io.Resource;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
-import reactor.core.scheduler.Schedulers;
 
 import java.io.IOException;
 import java.time.LocalDate;
-import java.util.List;
 @Tag(name = "AiRagController", description = "Rag接口")
 @Slf4j
 @RestController
@@ -65,7 +46,6 @@ public class AiRagController {
     // 对话代理
     ChatClient chatClient;
     VectorStore vectorStore;
-
 
     private static final String DEFAULT_SYSTEM_PROMPT = """
                         你是「Henry RAG」知识库系统的智能问答助手，专注于基于用户上传的知识库文档提供准确、可靠的信息支持。
@@ -96,20 +76,18 @@ public class AiRagController {
     public Flux<String> generatePost(@RequestParam(value = "message", defaultValue = "你好") String message) throws IOException {
 
         Long userId = BaseContext.getCurrentId();
-        return chatClient.prompt()
+        return  chatClient.prompt()
                 .user(message)
                 .system(a -> a.param("current_data", LocalDate.now().toString()))
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, userId))
                 .advisors(QuestionAnswerAdvisor
                         .builder(vectorStore)
                         .searchRequest(
-                                SearchRequest.builder().query(message).similarityThreshold(0.1).topK(5).build()
+                                SearchRequest.builder().query(message).similarityThreshold(0.1).topK(10).build()
                         )
                         .build())
                 .stream()// 流式方式
                 .content();
     }
-
-
 }
 
