@@ -42,7 +42,7 @@ public class SearchUtils {
                     .url(baseUrl)
                     .post(RequestBody.create(MediaType.parse("application/json"), objectMapper.writeValueAsString(requestBody)))
                     .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer" + apiKey)
+                    .header("Authorization", "Bearer " + apiKey)
                     .build();
 
 

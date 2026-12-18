@@ -97,7 +97,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User>
 
         Page<User> page = userMapper.pageQuery(userPageQueryDTO);
 
-        long total = page.size();
+        long total = page.getTotal();
         List<User> records = page.getResult();
 
         return new PageResult(total, records);

@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.henry.rag.entity.AliOssFile;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
 
 /**
 * @author Henry
@@ -16,7 +17,7 @@ import org.apache.ibatis.annotations.Mapper;
 @Mapper
 public interface AliOssFileMapper extends BaseMapper<AliOssFile> {
 
-    IPage<AliOssFile> findByFileNameContaining(Page<AliOssFile> page, String fileName);
+    IPage<AliOssFile> findByFileNameContaining(Page<AliOssFile> page, @Param("fileName") String fileName);
 }
 
 

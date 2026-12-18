@@ -19,3 +19,6 @@ logs/
 *.log
 .DS_Store
 Thumbs.db
+
+# 本地密钥配置（勿提交，仓库为公开仓库）
+application-dev.yml

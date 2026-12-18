@@ -16,12 +16,12 @@ spring:
         nums: 10
         engines: "duckduckgo,google,bing,brave,mojeek,presearch,qwant,startpage,yahoo,arxiv,crossref,google_scholar,internetarchivescholar,semantic_scholar"
     dashscope:
-      api-key: ${ALI_AI_KEY}
+      api-key: ${henry.dashscope.api-key}
 
     vectorstore:
       milvus:
         client:
-          host: "192.168.65.179" # default: localhost
+          host: "localhost" # default: localhost
           port: 19530 # default: 19530
           username: "" # default: root
           password: "" # default: milvus
@@ -33,7 +33,7 @@ spring:
         initializeSchema: true # 自动创建集合
   datasource:
     username: root
-    password: 123456
+    password: Chen1989Hao
     url: jdbc:mysql://localhost:3306/henry_rag?serverTimezone=UTC
     driver-class-name: com.mysql.cj.jdbc.Driver
     type: com.alibaba.druid.pool.DruidDataSource
@@ -51,10 +51,10 @@ spring:
           max-wait: 2000ms
 aliyun:
   alioss:
-    endpoint: oss-cn-shenzhen.aliyuncs.com
+    endpoint: oss-cn-beijing.aliyuncs.com
     access-key-id: ${alioss.access-key-id}
     access-key-secret: ${alioss.access-key-secret}
-    bucket-name: henry-rag
+    bucket-name: henrychenoss
 
 henry:
   jwt:
