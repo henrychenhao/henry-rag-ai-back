@@ -133,14 +133,14 @@ public class KnowledgeController {
 
     @Operation(summary = "delete",description = "文件删除")
     @DeleteMapping("/delete")
-    public BaseResponse deleteFiles(@RequestParam List<Long> ids){
+    public BaseResponse deleteFiles(@RequestParam("ids") List<Long> ids){
         return aliOssFileService.deleteFiles(ids);
     }
 
 
     @Operation(summary = "download",description = "文件下载")
     @GetMapping("/download")
-    public BaseResponse downloadFiles(@RequestParam List<Long> ids){
+    public BaseResponse downloadFiles(@RequestParam("ids") List<Long> ids){
         return aliOssFileService.downloadFiles(ids);
     }
 }

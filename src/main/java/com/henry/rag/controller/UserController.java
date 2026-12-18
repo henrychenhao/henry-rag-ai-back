@@ -171,7 +171,7 @@ public class UserController {
      */
     @GetMapping("/{id}")
     @Operation(summary = "info",description = "根据id查询user信息")
-    public BaseResponse<User> getById(@PathVariable Long id){
+    public BaseResponse<User> getById(@PathVariable("id") Long id){
         User employee = userService.getById(id);
         return ResultUtils.success(employee);
     }

@@ -31,11 +31,11 @@ public class LogInfoController {
     @Operation(summary = "分页查询日志信息（带条件查询）")
     @GetMapping("/page")
     public BaseResponse<IPage<LogInfo>> getLogInfoPage(
-            @RequestParam int page,
-            @RequestParam int size,
-            @RequestParam(required = false) String methodName,
-            @RequestParam(required = false) String className,
-            @RequestParam(required = false) String requestParams) {
+            @RequestParam("page") int page,
+            @RequestParam("size") int size,
+            @RequestParam(value = "methodName", required = false) String methodName,
+            @RequestParam(value = "className", required = false) String className,
+            @RequestParam(value = "requestParams", required = false) String requestParams) {
         Page<LogInfo> pageParam = new Page<>(page, size);
         QueryWrapper<LogInfo> queryWrapper = new QueryWrapper<>();
         if (methodName != null) {

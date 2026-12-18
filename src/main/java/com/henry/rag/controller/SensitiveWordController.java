@@ -48,7 +48,7 @@ public class SensitiveWordController {
 
     @Operation(summary = "删除敏感词")
     @DeleteMapping("/{id}")
-    public boolean deleteSensitiveWord(@PathVariable Integer id) {
+    public boolean deleteSensitiveWord(@PathVariable("id") Integer id) {
         return sensitiveWordService.removeById(id);
     }
 
@@ -70,7 +70,7 @@ public class SensitiveWordController {
 
     @Operation(summary = "分页查询敏感词")
     @GetMapping("/page")
-    public BaseResponse<IPage<SensitiveWord>> getSensitiveWordPage(@RequestParam int page, @RequestParam int size) {
+    public BaseResponse<IPage<SensitiveWord>> getSensitiveWordPage(@RequestParam("page") int page, @RequestParam("size") int size) {
         Page<SensitiveWord> pageParam = new Page<>(page, size);
         Page<SensitiveWord> page1 = sensitiveWordService.page(pageParam);
         page1.setTotal(page1.getRecords().size());

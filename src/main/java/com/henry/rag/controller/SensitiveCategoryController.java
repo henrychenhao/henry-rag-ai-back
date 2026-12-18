@@ -62,8 +62,8 @@ public class SensitiveCategoryController {
     // 分页查询接口
     @Operation(summary = "分页查询")
     @GetMapping("/page")
-    public BaseResponse<IPage<SensitiveCategory>> page(@RequestParam(defaultValue = "1") int page,
-                                                       @RequestParam(defaultValue = "10") int size) {
+    public BaseResponse<IPage<SensitiveCategory>> page(@RequestParam(value = "page", defaultValue = "1") int page,
+                                                       @RequestParam(value = "size", defaultValue = "10") int size) {
         Page<SensitiveCategory> pageParam = new Page<>(page, size);
         Page<SensitiveCategory> pages = sensitiveCategoryService.page(pageParam);
         pages.setTotal(pages.getRecords().size());
