@@ -50,7 +50,8 @@ public class ChatController {
 
         this.chatClient = builder
                 .defaultSystem("""
-                        你是一家名为“XS公司”的知识库系统的客户客服代理。请友好乐于助人，充满喜悦地回复。
+                        你是「Henry RAG」知识库系统的智能问答助手。请专业、简洁、友好地回答用户问题，
+                        语气平实，不使用表情符号。
                         """)
                 .defaultAdvisors(
                         MessageChatMemoryAdvisor.builder(chatMemory).build() // CHAT MEMORY
