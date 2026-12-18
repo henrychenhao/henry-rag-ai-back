@@ -3,6 +3,7 @@ package com.henry.rag.config;
 import com.alibaba.cloud.ai.advisor.RetrievalRerankAdvisor;
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.common.JwtTokenUserInterceptor;
+import com.henry.rag.transformer.ClassSectionTransformer;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.messages.Message;
@@ -33,6 +34,15 @@ public class ApplicationConfig implements WebMvcConfigurer {
     @Bean
     public TokenTextSplitter tokenTextSplitter() {
         return new TokenTextSplitter();
+    }
+
+    /**
+     * 名单类文档的班级标题感知改写器：入库前给每行数据打上所属班级前缀，
+     * 避免 TokenTextSplitter 按长度切分后学生与班级标题分离、AI 归属出错
+     */
+    @Bean
+    public ClassSectionTransformer classSectionTransformer() {
+        return new ClassSectionTransformer();
     }
 
     @Bean

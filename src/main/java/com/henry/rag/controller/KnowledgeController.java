@@ -17,6 +17,7 @@ import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.pojo.dto.QueryFileDTO;
 import com.henry.rag.service.AliOssFileService;
 import com.henry.rag.utils.AliOssUtil;
+import com.henry.rag.transformer.ClassSectionTransformer;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.extern.slf4j.Slf4j;
@@ -49,6 +50,9 @@ public class KnowledgeController {
 
     @Autowired
     private TokenTextSplitter tokenTextSplitter;
+
+    @Autowired
+    private ClassSectionTransformer classSectionTransformer;
 
     @Autowired
     private AliOssFileService aliOssFileService;
@@ -92,8 +96,9 @@ public class KnowledgeController {
                 List<Document> documents = reader.read();
 
                 //documents.forEach(document -> {document.getMetadata().put("source",originalFilename)});
-                 // 2. 分词
-                List<Document> splitDocuments = tokenTextSplitter.apply(documents);
+                 // 2. 名单类文档先按班级标题改写（每行携带归属），再切分，
+                 //    避免切分边界把学生与班级标题拆开导致 AI 归属错误
+                List<Document> splitDocuments = tokenTextSplitter.apply(classSectionTransformer.apply(documents));
                 // 3. 向量化
                 // 4. 保存向量 自动调用向量模型向量化方法
                 vectorStore.add(splitDocuments);
