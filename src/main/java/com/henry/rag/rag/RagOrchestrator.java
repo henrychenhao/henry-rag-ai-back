@@ -73,8 +73,9 @@ public class RagOrchestrator {
             1. 只使用资料中的信息作答，资料中没有的内容如实说明「知识库中未找到相关信息」，不要编造；
             2. 涉及数字、名单、班级等事实时逐条核对资料，避免遗漏或张冠李戴；
             3. 回答简洁、专业、直接，使用中文，不使用表情符号；
-            4. 回答末尾另起一行注明引用来源，格式为「来源：文件名」；
-            5. 当【知识库资料】与问题相关时必须只依据资料作答；若资料明显不相关（例如限定文档中根本没有该主题），直接回答未找到相关信息，不要用历史对话中的旧结论充数。
+            4. 回答末尾另起一行注明引用来源，格式为「来源：文件名」，来源只能从本轮【知识库资料】的文件名中选择，不得引用其他文档或标注「MEMORY」；若未找到相关信息则不要注明来源；
+            5. 【知识库资料】是本轮唯一可信依据，优先级高于历史对话；历史对话中的先前回答可能来自其他文档或旧范围，严禁复述或套用其结论、数字、名单与来源；
+            6. 若本轮资料没有包含回答问题所需的信息（例如所选文档并非该主题），直接回答「在所选文档中未找到相关信息」，不要注明来源，也不要根据历史对话或常识推测作答。
             今天的日期：%s
 
             【知识库资料】
@@ -96,7 +97,8 @@ public class RagOrchestrator {
             2. 各批要点只是文档局部片段，若存在局部统计口径不一致，不要拼接出矛盾的总数，可说明以明细为准或只描述范围；
             3. 不要编造要点中不存在的信息；若要点均无关，如实说明知识库中没有找到相关内容；
             4. 结构清晰，可用分点或小标题；使用中文，不使用表情符号；
-            5. 回答末尾注明参考来源文件名。
+            5. 回答末尾注明参考来源文件名，来源只能是下方要点中出现的文件名；
+            6. 只依据下方分批提炼要点作答，不要复述历史对话中的旧结论。
             今天的日期：%s
 
             【分批提炼要点】
@@ -162,11 +164,29 @@ public class RagOrchestrator {
                     .build();
             return Flux.just(metaEvent(meta), tokenEvent(decision.getReason()), doneEvent());
         }
+        // 对话记忆按检索范围隔离：同一会话切换文档范围后，不携带旧范围的回答作为上下文，
+        // 避免模型把旧文档的结论套到当前所选文档上（也避免跨范围串答）。
+        String memoryId = scopedMemoryId(conversationId, decision.getScopeFiles());
         return switch (decision.getMode()) {
-            case STRUCTURED_SQL -> structuredAnswer(q, decision, conversationId);
-            case MAP_REDUCE -> mapReduceAnswer(q, decision, conversationId);
-            default -> vectorAnswer(q, decision, conversationId);
+            case STRUCTURED_SQL -> structuredAnswer(q, decision, memoryId);
+            case MAP_REDUCE -> mapReduceAnswer(q, decision, memoryId);
+            default -> vectorAnswer(q, decision, memoryId);
         };
+    }
+
+    /**
+     * 按「范围文件名集合」派生独立的对话记忆标识。
+     * 范围为空时沿用原会话 ID；范围非空时追加范围指纹，相当于每个文档范围一份独立上下文。
+     */
+    static String scopedMemoryId(String conversationId, List<String> scopeFiles) {
+        if (conversationId == null || scopeFiles == null || scopeFiles.isEmpty()) {
+            return conversationId;
+        }
+        List<String> sorted = new ArrayList<>(new LinkedHashSet<>(scopeFiles));
+        sorted.sort(String::compareTo);
+        String joined = String.join("|", sorted);
+        String fingerprint = Integer.toHexString(joined.hashCode());
+        return conversationId + "#scope-" + fingerprint;
     }
 
     // ---------------------------------------------------------------------
@@ -301,7 +321,8 @@ public class RagOrchestrator {
                 1. 数字、名单、统计结果必须与查询结果完全一致，不得改动、遗漏或编造；
                 2. 若查询结果为空，如实说明数据库中没有查到符合条件的数据；
                 3. 回答简洁、专业、直接，使用中文，不使用表情符号；必要时可简要说明统计口径；
-                4. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论。
+                4. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论；
+                5. 只依据下面的查询结果作答，不要复述历史对话中的旧结论。
                 今天的日期：%s
 
                 【已执行 SQL】
