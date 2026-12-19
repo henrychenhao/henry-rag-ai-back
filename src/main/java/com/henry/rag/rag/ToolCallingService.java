@@ -299,7 +299,8 @@ public class ToolCallingService {
             // 限定范围内相似度阈值可能过高，放宽阈值再试一次
             docs = doSearch(query, filter, 0.0);
         }
-        return dedupe(docs);
+        // 与向量问答一致：过滤低相关长尾分片，避免无关文档进入工具结果与溯源引用
+        return RelevanceFilter.filter(dedupe(docs));
     }
 
     private List<Document> doSearch(String query, String filter, double threshold) {

@@ -80,9 +80,9 @@ public class RagOrchestrator {
             1. 只使用资料中的信息作答，资料中没有的内容如实说明「知识库中未找到相关信息」，不要编造；
             2. 涉及数字、名单、班级等事实时逐条核对资料，避免遗漏或张冠李戴；
             3. 回答简洁、专业、直接，使用中文，不使用表情符号；
-            4. 引用资料时，在相应结论句末标注资料编号，格式为 [n]（n 为【资料 n】的编号，如 [1]、[2]，多个来源写 [1][3]）；回答末尾另起一行注明引用来源，格式为「来源：文件名」，来源只能从本轮【知识库资料】的文件名中选择，不得引用其他文档或标注「MEMORY」；若未找到相关信息则不要注明来源，也不要标注 [n]；
+            4. 引用资料时，在相应结论句末标注资料编号，格式为 [n]（n 为【资料 n】的编号，如 [1]、[2]，多个来源写 [1][3]）；每个事实结论句都应至少标注一个有效编号；只在关键结论句标注，同一段连续内容不要反复标注；编号只能取【资料 n】中的 n，不要把金额、人数、年份等数字当作引用编号（例如「罚款5元」不能写成 [5]）；不要另起一行写「来源：文件名」或罗列来源清单，系统会自动按 [n] 展示引用来源；不得标注「MEMORY」；若未找到相关信息则不要标注 [n]；
             5. 【知识库资料】是本轮唯一可信依据，优先级高于历史对话；历史对话中的先前回答可能来自其他文档或旧范围，严禁复述或套用其结论、数字、名单与来源；
-            6. 若本轮资料没有包含回答问题所需的信息（例如所选文档并非该主题），直接回答「在所选文档中未找到相关信息」，不要注明来源，也不要根据历史对话或常识推测作答。
+            6. 若本轮资料没有包含回答问题所需的信息（例如所选文档并非该主题），直接回答「在所选文档中未找到相关信息」，也不要标注 [n]；不要根据历史对话或常识推测作答。
             今天的日期：%s
 
             【知识库资料】
@@ -104,8 +104,7 @@ public class RagOrchestrator {
             2. 各批要点只是文档局部片段，若存在局部统计口径不一致，不要拼接出矛盾的总数，可说明以明细为准或只描述范围；
             3. 不要编造要点中不存在的信息；若要点均无关，如实说明知识库中没有找到相关内容；
             4. 结构清晰，可用分点或小标题；使用中文，不使用表情符号；
-            5. 回答末尾注明参考来源文件名，来源只能是下方要点中出现的文件名；
-            6. 只依据下方分批提炼要点作答，不要复述历史对话中的旧结论。
+            5. 只依据下方分批提炼要点作答，不要复述历史对话中的旧结论；不要另起一行罗列「来源：文件名」，引用来源由系统统一展示；
             今天的日期：%s
 
             【分批提炼要点】
@@ -117,7 +116,7 @@ public class RagOrchestrator {
             1. 只使用工具结果中的信息作答；工具结果为空或失败时如实说明「知识库中未找到相关信息」，不要编造；
             2. 数字、名单、统计结果必须与工具结果完全一致，不得改动、遗漏或编造；
             3. 回答简洁、专业、直接，使用中文，不使用表情符号；
-            4. 回答末尾另起一行注明引用来源，格式为「来源：文件名」，文件名必须取自本轮工具结果中标注的「来源文件」或「来源：」或【可引用来源】，不得标注「MEMORY」；引用具体资料片段或结构化查询结果时，可在相应结论句末标注来源编号 [n]；若未找到相关信息则不要注明来源，也不要标注 [n]；
+            4. 引用具体资料片段或结构化查询结果时，在相应结论句末标注来源编号对照清单中的编号 [n]（清单仅供你查找编号，不要在回答中输出或复述清单标题与内容）；每个事实结论句都应至少标注一个有效编号；不要另起一行写「来源：文件名」或罗列来源清单，系统会自动按 [n] 展示引用来源；不得标注「MEMORY」；若未找到相关信息则不要标注 [n]；
             5. 只依据下面的工具结果作答，不要复述历史对话中的旧结论；
             6. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论。
             今天的日期：%s
@@ -282,14 +281,13 @@ public class RagOrchestrator {
         String system = withCitationGuard(
                 VECTOR_SYSTEM_TEMPLATE.formatted(LocalDate.now(), bundle.context()),
                 references.size());
-        Flux<ServerSentEvent<String>> body = memoryClient.prompt()
+        Flux<String> content = memoryClient.prompt()
                 .system(system)
                 .user(question)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                 .stream()
-                .content()
-                .filter(Objects::nonNull)
-                .map(RagOrchestrator::tokenEvent)
+                .content();
+        Flux<ServerSentEvent<String>> body = citedTokenStream(content, references.size())
                 .onErrorResume(e -> {
                     log.error("向量问答生成失败", e);
                     return Flux.just(tokenEvent("\n\n（生成回答时出现异常，请稍后重试）"));
@@ -304,7 +302,8 @@ public class RagOrchestrator {
             // 相似度阈值可能导致范围内召回为空，放宽阈值再试一次
             docs = searchVector(question, filter, VECTOR_TOP_K, 0.0);
         }
-        return docs == null ? List.of() : docs;
+        // 过滤低相关长尾分片：避免无关文档（如问考勤却召回分班表）混入上下文与来源列表
+        return RelevanceFilter.filter(docs == null ? List.of() : docs);
     }
 
     private List<Document> searchVector(String query, String filter, int topK, double threshold) {
@@ -398,7 +397,7 @@ public class RagOrchestrator {
                 3. 回答简洁、专业、直接，使用中文，不使用表情符号；必要时可简要说明统计口径；
                 4. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论；
                 5. 只依据下面的查询结果作答，不要复述历史对话中的旧结论；
-                6. 引用查询结果时，可在结论句末标注【可引用来源】中的编号，如 [1]；若未查到数据则不要标注。
+                6. 引用查询结果时，在结论句末标注来源编号对照清单中的编号 [n]（清单仅供你查找编号，不要在回答中输出或复述清单标题与内容）；每个事实结论句都应至少标注一个有效编号；不要另起一行罗列来源清单，系统会自动按 [n] 展示引用来源；若未查到数据则不要标注 [n]。
                 今天的日期：%s
 
                 【已执行 SQL】
@@ -412,14 +411,13 @@ public class RagOrchestrator {
                 StructuredQueryService.toMarkdownTable(result), referenceList);
         system = withCitationGuard(system, references.size());
 
-        Flux<ServerSentEvent<String>> body = memoryClient.prompt()
+        Flux<String> content = memoryClient.prompt()
                 .system(system)
                 .user(question)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                 .stream()
-                .content()
-                .filter(Objects::nonNull)
-                .map(RagOrchestrator::tokenEvent)
+                .content();
+        Flux<ServerSentEvent<String>> body = citedTokenStream(content, references.size())
                 .onErrorResume(e -> {
                     log.error("结构化查询回答生成失败", e);
                     // 极端情况下模型生成失败，直接用模板兜底给出精确结果
@@ -484,14 +482,13 @@ public class RagOrchestrator {
                         combined = combined.substring(0, REDUCE_MAX_CHARS) + "\n…（要点过长，已截断）";
                     }
                     String system = REDUCE_SYSTEM_TEMPLATE.formatted(LocalDate.now(), combined);
-                    return memoryClient.prompt()
+                    Flux<String> content = memoryClient.prompt()
                             .system(system)
                             .user(question)
                             .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                             .stream()
-                            .content()
-                            .filter(Objects::nonNull)
-                            .map(RagOrchestrator::tokenEvent)
+                            .content();
+                    return citedTokenStream(content, references.size())
                             .onErrorResume(e -> {
                                 log.error("Map-Reduce 汇总生成失败", e);
                                 return Flux.just(tokenEvent("\n\n（汇总回答生成时出现异常，请稍后重试）"));
@@ -741,14 +738,13 @@ public class RagOrchestrator {
         String system = withCitationGuard(
                 TOOL_ANSWER_SYSTEM_TEMPLATE.formatted(LocalDate.now(), finalToolContext),
                 references.size());
-        Flux<ServerSentEvent<String>> body = memoryClient.prompt()
+        Flux<String> content = memoryClient.prompt()
                 .system(system)
                 .user(question)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                 .stream()
-                .content()
-                .filter(Objects::nonNull)
-                .map(RagOrchestrator::tokenEvent)
+                .content();
+        Flux<ServerSentEvent<String>> body = citedTokenStream(content, references.size())
                 .onErrorResume(e -> {
                     log.error("Tool Calling 回答生成失败", e);
                     if (finalToolContext == null || finalToolContext.isBlank()) {
@@ -895,7 +891,7 @@ public class RagOrchestrator {
             return system + "\n本轮没有可引用的资料编号，请不要在回答中标注 [n]。\n";
         }
         return system + "\n本轮可引用编号仅限 [1] 至 [" + maxIndex
-                + "]，请勿引用不存在的编号；引用时只保留 [n] 本身，不要写成链接。\n";
+                + "]；每个包含资料事实的结论句末都应标注一个该范围内的 [n]，不要标注范围外编号，也不要把金额、人数等数字写成引用；引用时只保留 [n] 本身，不要写成链接。\n";
     }
 
     /**
@@ -905,7 +901,7 @@ public class RagOrchestrator {
         if (references == null || references.isEmpty()) {
             return "";
         }
-        StringBuilder sb = new StringBuilder("【可引用来源】（引用时在相应结论句末标注对应编号，如 [1]）\n");
+        StringBuilder sb = new StringBuilder("（来源编号对照：以下编号仅供引用，不要在回答中输出本清单）\n");
         for (SourceReference ref : references) {
             sb.append("[").append(ref.getIndex()).append("] ");
             if (SourceReference.TYPE_STRUCTURED.equals(ref.getType())) {
@@ -940,6 +936,26 @@ public class RagOrchestrator {
                 .event("message")
                 .data(token == null ? "" : token)
                 .build();
+    }
+
+    /**
+     * 把模型输出的 token 流转成 SSE：逐段校验行内引用 [n]，只保留 1..maxIndex 范围内的编号，
+     * 越界引用直接剔除，避免模型编造不存在的来源编号。
+     */
+    private static Flux<ServerSentEvent<String>> citedTokenStream(Flux<String> content, int maxIndex) {
+        return Flux.defer(() -> {
+            CitationStreamSanitizer sanitizer = new CitationStreamSanitizer(maxIndex);
+            return content.filter(Objects::nonNull)
+                    .concatMapIterable(token -> {
+                        String out = sanitizer.accept(token);
+                        return out.isEmpty() ? List.<String>of() : List.of(out);
+                    })
+                    .concatWith(Flux.defer(() -> {
+                        String tail = sanitizer.flush();
+                        return tail.isEmpty() ? Flux.empty() : Flux.just(tail);
+                    }))
+                    .map(RagOrchestrator::tokenEvent);
+        });
     }
 
     private static ServerSentEvent<String> doneEvent() {
