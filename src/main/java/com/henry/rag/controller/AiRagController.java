@@ -17,6 +17,7 @@ import reactor.core.publisher.Flux;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * RAG 问答接口：统一入口，内部由 {@link RagOrchestrator} 完成查询路由
@@ -75,10 +76,14 @@ public class AiRagController {
             return Flux.just(ServerSentEvent.<String>builder().event("message").data(blockReply).build());
         }
 
-        // 收集流式回答，流结束（完成/取消/异常）后统一落库，异常中断也保留已生成的部分
+        // 收集流式回答与 meta（路由/来源引用），流结束（完成/取消/异常）后统一落库，异常中断也保留已生成的部分
         StringBuilder answerCollector = new StringBuilder();
+        AtomicReference<String> metaCollector = new AtomicReference<>();
         return ragOrchestrator.answer(message, sources, conversationId)
                 .doOnNext(event -> {
+                    if ("meta".equals(event.event()) && event.data() != null) {
+                        metaCollector.set(event.data());
+                    }
                     if ("message".equals(event.event()) && event.data() != null) {
                         answerCollector.append(event.data());
                     }
@@ -86,7 +91,7 @@ public class AiRagController {
                 .doFinally(signal -> {
                     String answer = answerCollector.toString();
                     if (sessionValid && !answer.isBlank()) {
-                        chatSessionService.saveMessage(sessionId, ROLE_ASSISTANT, answer);
+                        chatSessionService.saveMessage(sessionId, ROLE_ASSISTANT, answer, metaCollector.get());
                     }
                 });
     }

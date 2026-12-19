@@ -17,6 +17,8 @@ public class ToolPlanOutcome {
     private String combinedContext;
     /** 模型未调用工具时直接给出的文本（可能为空） */
     private String directAnswer;
+    /** 工具执行过程中产生的来源引用（分片级原文片段 / 结构化表来源） */
+    private List<SourceReference> references;
 
     public boolean hasResults() {
         return traces != null && !traces.isEmpty();

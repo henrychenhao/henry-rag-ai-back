@@ -79,10 +79,16 @@ public class ChatSessionServiceImpl extends ServiceImpl<ChatSessionMapper, ChatS
 
     @Override
     public void saveMessage(Long sessionId, String role, String content) {
+        saveMessage(sessionId, role, content, null);
+    }
+
+    @Override
+    public void saveMessage(Long sessionId, String role, String content, String meta) {
         ChatMessage message = new ChatMessage();
         message.setSessionId(sessionId);
         message.setRole(role);
         message.setContent(content);
+        message.setMeta(meta);
         message.setCreateTime(new Date());
         chatMessageMapper.insert(message);
 

@@ -29,6 +29,9 @@ public class ChatMessage {
     /** 消息内容（Markdown 文本） */
     private String content;
 
+    /** 助手消息的路由与来源引用元信息（RagMeta JSON），用于历史会话还原 [n] 引用与溯源片段 */
+    private String meta;
+
     /** 创建时间 */
     private Date createTime;
 }

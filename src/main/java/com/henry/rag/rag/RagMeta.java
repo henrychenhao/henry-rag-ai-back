@@ -27,6 +27,8 @@ public class RagMeta {
     private List<String> scopeFiles;
     /** 实际召回的来源文件名 */
     private List<String> sources;
+    /** 分片级来源引用（编号、文件名、分片序号、原文片段等），用于行内 [n] 引用与点击溯源 */
+    private List<SourceReference> references;
     /** 向量召回分片数 */
     private Integer retrievedCount;
     /** 执行的 SQL（结构化查询） */

@@ -1,6 +1,7 @@
 package com.henry.rag.rag;
 
 import com.alibaba.fastjson2.JSON;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.mapper.AliOssFileMapper;
 import com.henry.rag.structured.StructuredDataService;
@@ -68,6 +69,8 @@ public class RagOrchestrator {
     private static final int MAP_BATCH_MAX_CHUNKS = 12;
     private static final int MAP_PARTIAL_MAX_CHARS = 700;
     private static final int REDUCE_MAX_CHARS = 9000;
+    /** Map-Reduce 下发给前端的溯源引用条数上限 */
+    private static final int MAX_MAP_REFERENCES = 10;
     private static final int MAP_TIMEOUT_SECONDS = 120;
     /** Map 并发线程数：与 DashScope 常规并发额度匹配，一次请求即可完成全部批次 */
     private static final int MAP_CONCURRENCY = 4;
@@ -77,7 +80,7 @@ public class RagOrchestrator {
             1. 只使用资料中的信息作答，资料中没有的内容如实说明「知识库中未找到相关信息」，不要编造；
             2. 涉及数字、名单、班级等事实时逐条核对资料，避免遗漏或张冠李戴；
             3. 回答简洁、专业、直接，使用中文，不使用表情符号；
-            4. 回答末尾另起一行注明引用来源，格式为「来源：文件名」，来源只能从本轮【知识库资料】的文件名中选择，不得引用其他文档或标注「MEMORY」；若未找到相关信息则不要注明来源；
+            4. 引用资料时，在相应结论句末标注资料编号，格式为 [n]（n 为【资料 n】的编号，如 [1]、[2]，多个来源写 [1][3]）；回答末尾另起一行注明引用来源，格式为「来源：文件名」，来源只能从本轮【知识库资料】的文件名中选择，不得引用其他文档或标注「MEMORY」；若未找到相关信息则不要注明来源，也不要标注 [n]；
             5. 【知识库资料】是本轮唯一可信依据，优先级高于历史对话；历史对话中的先前回答可能来自其他文档或旧范围，严禁复述或套用其结论、数字、名单与来源；
             6. 若本轮资料没有包含回答问题所需的信息（例如所选文档并非该主题），直接回答「在所选文档中未找到相关信息」，不要注明来源，也不要根据历史对话或常识推测作答。
             今天的日期：%s
@@ -114,7 +117,7 @@ public class RagOrchestrator {
             1. 只使用工具结果中的信息作答；工具结果为空或失败时如实说明「知识库中未找到相关信息」，不要编造；
             2. 数字、名单、统计结果必须与工具结果完全一致，不得改动、遗漏或编造；
             3. 回答简洁、专业、直接，使用中文，不使用表情符号；
-            4. 回答末尾另起一行注明引用来源，格式为「来源：文件名」，文件名必须取自本轮工具结果中标注的「来源文件」或「来源：」，不得标注「MEMORY」；若未找到相关信息则不要注明来源；
+            4. 回答末尾另起一行注明引用来源，格式为「来源：文件名」，文件名必须取自本轮工具结果中标注的「来源文件」或「来源：」或【可引用来源】，不得标注「MEMORY」；引用具体资料片段或结构化查询结果时，可在相应结论句末标注来源编号 [n]；若未找到相关信息则不要注明来源，也不要标注 [n]；
             5. 只依据下面的工具结果作答，不要复述历史对话中的旧结论；
             6. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论。
             今天的日期：%s
@@ -246,6 +249,24 @@ public class RagOrchestrator {
             }
         }
 
+        if (dedup.isEmpty()) {
+            RagMeta emptyMeta = RagMeta.builder()
+                    .mode(decision.getMode().getCode())
+                    .modeLabel(decision.getMode().getLabel())
+                    .reason(decision.getReason())
+                    .scopeSource(decision.getScopeSource())
+                    .scopeFiles(emptyToNull(decision.getScopeFiles()))
+                    .fallbackNote(decision.getFallbackNote())
+                    .build();
+            String reply = decision.getScopeFiles().isEmpty()
+                    ? "知识库中暂未检索到与这个问题相关的内容。请确认文档已上传并完成向量化，或换个问法再试。"
+                    : "在所选文档「" + String.join("、", decision.getScopeFiles())
+                    + "」中未检索到与这个问题相关的内容，请确认内容是否在该文档中。";
+            return Flux.just(metaEvent(emptyMeta), tokenEvent(reply), doneEvent());
+        }
+
+        ContextBundle bundle = buildVectorContext(dedup);
+        List<SourceReference> references = enrichReferences(bundle.references());
         RagMeta meta = RagMeta.builder()
                 .mode(decision.getMode().getCode())
                 .modeLabel(decision.getMode().getLabel())
@@ -253,20 +274,14 @@ public class RagOrchestrator {
                 .scopeSource(decision.getScopeSource())
                 .scopeFiles(emptyToNull(decision.getScopeFiles()))
                 .sources(sources.isEmpty() ? null : sources)
+                .references(emptyToNull(references))
                 .retrievedCount(dedup.size())
                 .fallbackNote(decision.getFallbackNote())
                 .build();
 
-        if (dedup.isEmpty()) {
-            String reply = decision.getScopeFiles().isEmpty()
-                    ? "知识库中暂未检索到与这个问题相关的内容。请确认文档已上传并完成向量化，或换个问法再试。"
-                    : "在所选文档「" + String.join("、", decision.getScopeFiles())
-                    + "」中未检索到与这个问题相关的内容，请确认内容是否在该文档中。";
-            return Flux.just(metaEvent(meta), tokenEvent(reply), doneEvent());
-        }
-
-        String context = formatContext(dedup);
-        String system = VECTOR_SYSTEM_TEMPLATE.formatted(LocalDate.now(), context);
+        String system = withCitationGuard(
+                VECTOR_SYSTEM_TEMPLATE.formatted(LocalDate.now(), bundle.context()),
+                references.size());
         Flux<ServerSentEvent<String>> body = memoryClient.prompt()
                 .system(system)
                 .user(question)
@@ -308,8 +323,13 @@ public class RagOrchestrator {
         }
     }
 
-    private String formatContext(List<Document> docs) {
+    /**
+     * 构造向量问答的上下文与分片级引用：只有真正放进上下文的资料才产生编号引用，
+     * 保证正文 [n] 标注与原始分片一一对应。
+     */
+    private ContextBundle buildVectorContext(List<Document> docs) {
         StringBuilder sb = new StringBuilder();
+        List<SourceReference> references = new ArrayList<>();
         int totalChars = 0;
         int index = 1;
         for (Document doc : docs) {
@@ -325,10 +345,11 @@ public class RagOrchestrator {
                 break;
             }
             sb.append(block);
+            references.add(chunkReference(index, doc));
             totalChars += block.length();
             index++;
         }
-        return sb.toString();
+        return new ContextBundle(sb.toString(), references);
     }
 
     // ---------------------------------------------------------------------
@@ -355,6 +376,7 @@ public class RagOrchestrator {
                             + "。请根据问题重新选择工具：可改写问题后再次调用 queryStructuredData，或改用 searchKnowledgeBase 检索文档。");
         }
 
+        List<SourceReference> references = structuredReferences(tables, result);
         RagMeta meta = RagMeta.builder()
                 .mode(RagMode.STRUCTURED_SQL.getCode())
                 .modeLabel(RagMode.STRUCTURED_SQL.getLabel())
@@ -364,16 +386,19 @@ public class RagOrchestrator {
                 .sql(result.getSql())
                 .rowCount(result.getRowCount())
                 .tables(result.getTables())
+                .references(emptyToNull(references))
                 .fallbackNote(decision.getFallbackNote())
                 .build();
 
+        String referenceList = formatReferenceList(references);
         String system = """
                 你是「Henry RAG」知识库系统的智能问答助手。系统已经通过只读 SQL 从结构化数据库中得到精确结果，请严格依据查询结果回答用户问题：
                 1. 数字、名单、统计结果必须与查询结果完全一致，不得改动、遗漏或编造；
                 2. 若查询结果为空，如实说明数据库中没有查到符合条件的数据；
                 3. 回答简洁、专业、直接，使用中文，不使用表情符号；必要时可简要说明统计口径；
                 4. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论；
-                5. 只依据下面的查询结果作答，不要复述历史对话中的旧结论。
+                5. 只依据下面的查询结果作答，不要复述历史对话中的旧结论；
+                6. 引用查询结果时，可在结论句末标注【可引用来源】中的编号，如 [1]；若未查到数据则不要标注。
                 今天的日期：%s
 
                 【已执行 SQL】
@@ -381,8 +406,11 @@ public class RagOrchestrator {
 
                 【查询结果（共 %d 行）】
                 %s
+
+                %s
                 """.formatted(LocalDate.now(), result.getSql(), result.getRowCount(),
-                StructuredQueryService.toMarkdownTable(result));
+                StructuredQueryService.toMarkdownTable(result), referenceList);
+        system = withCitationGuard(system, references.size());
 
         Flux<ServerSentEvent<String>> body = memoryClient.prompt()
                 .system(system)
@@ -426,6 +454,7 @@ public class RagOrchestrator {
         }
         List<List<Document>> batches = buildBatches(selected);
         List<String> sources = collectSources(selected);
+        List<SourceReference> references = enrichReferences(mapReduceReferences(selected));
 
         RagMeta meta = RagMeta.builder()
                 .mode(RagMode.MAP_REDUCE.getCode())
@@ -434,6 +463,7 @@ public class RagOrchestrator {
                 .scopeSource(decision.getScopeSource())
                 .scopeFiles(emptyToNull(decision.getScopeFiles()))
                 .sources(sources.isEmpty() ? null : sources)
+                .references(emptyToNull(references))
                 .chunkCount(selected.size())
                 .batchCount(batches.size())
                 .truncated(truncated)
@@ -656,6 +686,7 @@ public class RagOrchestrator {
 
         List<String> tablesUsed = new ArrayList<>();
         List<String> sources = new ArrayList<>();
+        List<SourceReference> references = enrichReferences(outcome.getReferences());
         String sql = null;
         Integer rowCount = null;
         Integer retrievedCount = null;
@@ -697,11 +728,19 @@ public class RagOrchestrator {
                 .tables(tablesUsed.isEmpty() ? null : tablesUsed)
                 .retrievedCount(retrievedCount)
                 .sources(sources.isEmpty() ? null : sources)
+                .references(emptyToNull(references))
                 .fallbackNote(decision.getFallbackNote())
                 .build();
 
         String toolContext = outcome.getCombinedContext();
-        String system = TOOL_ANSWER_SYSTEM_TEMPLATE.formatted(LocalDate.now(), toolContext);
+        String referenceList = formatReferenceList(references);
+        if (!referenceList.isEmpty()) {
+            toolContext = toolContext + "\n\n" + referenceList;
+        }
+        final String finalToolContext = toolContext;
+        String system = withCitationGuard(
+                TOOL_ANSWER_SYSTEM_TEMPLATE.formatted(LocalDate.now(), finalToolContext),
+                references.size());
         Flux<ServerSentEvent<String>> body = memoryClient.prompt()
                 .system(system)
                 .user(question)
@@ -712,10 +751,10 @@ public class RagOrchestrator {
                 .map(RagOrchestrator::tokenEvent)
                 .onErrorResume(e -> {
                     log.error("Tool Calling 回答生成失败", e);
-                    if (toolContext == null || toolContext.isBlank()) {
+                    if (finalToolContext == null || finalToolContext.isBlank()) {
                         return Flux.just(tokenEvent("\n\n（生成回答时出现异常，请稍后重试）"));
                     }
-                    return Flux.just(tokenEvent("模型生成回答失败，以下为工具查询结果：\n\n" + truncate(toolContext, 1800)));
+                    return Flux.just(tokenEvent("模型生成回答失败，以下为工具查询结果：\n\n" + truncate(finalToolContext, 1800)));
                 });
         return Flux.concat(Flux.just(metaEvent(meta)), body);
     }
@@ -728,6 +767,161 @@ public class RagOrchestrator {
             return first;
         }
         return first + " " + second;
+    }
+
+    // ---------------------------------------------------------------------
+    // 来源引用（分片级溯源）
+    // ---------------------------------------------------------------------
+
+    private SourceReference chunkReference(int index, Document doc) {
+        Map<String, Object> metadata = doc.getMetadata();
+        String fileId = metadata != null && metadata.get("fileId") != null
+                ? String.valueOf(metadata.get("fileId")) : null;
+        Integer chunkIndex = metadata != null && metadata.get("chunkIndex") instanceof Number n
+                ? n.intValue() : null;
+        return SourceReference.fromChunk(index, docSource(doc), fileId, chunkIndex,
+                doc.getText(), doc.getScore());
+    }
+
+    /**
+     * 结构化查询引用：每个命中的表一条，附来源文件与命中行数。
+     */
+    private List<SourceReference> structuredReferences(List<StructuredTableMeta> tables,
+                                                       StructuredQueryResult result) {
+        if (tables == null || tables.isEmpty()) {
+            return List.of();
+        }
+        Set<String> used = result == null || result.getTables() == null
+                ? Set.of() : new LinkedHashSet<>(result.getTables());
+        Integer rowCount = result == null ? null : result.getRowCount();
+        List<SourceReference> references = new ArrayList<>();
+        int index = 1;
+        for (StructuredTableMeta table : tables) {
+            if (!used.isEmpty() && table.getDisplayName() != null
+                    && !used.contains(table.getDisplayName())) {
+                continue;
+            }
+            String fileId = table.getFileId() == null ? null : String.valueOf(table.getFileId());
+            references.add(SourceReference.fromStructured(index++, table.getFileName(), fileId,
+                    table.getDisplayName(), rowCount));
+        }
+        return references;
+    }
+
+    /**
+     * Map-Reduce 覆盖分片数可能很多，只取各来源轮流抽样的代表片段作为溯源引用。
+     */
+    private List<SourceReference> mapReduceReferences(List<Document> selected) {
+        if (selected == null || selected.isEmpty()) {
+            return List.of();
+        }
+        Map<String, List<Document>> groups = new LinkedHashMap<>();
+        for (Document doc : selected) {
+            groups.computeIfAbsent(docSource(doc), k -> new ArrayList<>()).add(doc);
+        }
+        List<Document> picked = new ArrayList<>();
+        int round = 0;
+        while (picked.size() < MAX_MAP_REFERENCES) {
+            boolean any = false;
+            for (List<Document> group : groups.values()) {
+                if (round < group.size()) {
+                    picked.add(group.get(round));
+                    any = true;
+                    if (picked.size() >= MAX_MAP_REFERENCES) {
+                        break;
+                    }
+                }
+            }
+            if (!any) {
+                break;
+            }
+            round++;
+        }
+        List<SourceReference> references = new ArrayList<>(picked.size());
+        int index = 1;
+        for (Document doc : picked) {
+            references.add(chunkReference(index++, doc));
+        }
+        return references;
+    }
+
+    /**
+     * 历史向量可能未携带 fileId，按文件名回查 ali_oss_file 补齐，便于前端定位文件。
+     */
+    private List<SourceReference> enrichReferences(List<SourceReference> references) {
+        if (references == null || references.isEmpty()) {
+            return List.of();
+        }
+        Set<String> missingNames = new LinkedHashSet<>();
+        for (SourceReference ref : references) {
+            if ((ref.getFileId() == null || ref.getFileId().isBlank())
+                    && ref.getFileName() != null && !ref.getFileName().isBlank()
+                    && !"未知来源".equals(ref.getFileName())) {
+                missingNames.add(ref.getFileName());
+            }
+        }
+        if (!missingNames.isEmpty()) {
+            try {
+                List<AliOssFile> files = aliOssFileMapper.selectList(
+                        new LambdaQueryWrapper<AliOssFile>().in(AliOssFile::getFileName, missingNames));
+                if (files != null) {
+                    Map<String, String> idByName = new LinkedHashMap<>();
+                    for (AliOssFile file : files) {
+                        if (file.getFileName() != null && file.getId() != null) {
+                            idByName.putIfAbsent(file.getFileName(), String.valueOf(file.getId()));
+                        }
+                    }
+                    for (SourceReference ref : references) {
+                        if (ref.getFileId() == null || ref.getFileId().isBlank()) {
+                            String id = idByName.get(ref.getFileName());
+                            if (id != null) {
+                                ref.setFileId(id);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("回查来源文件 ID 失败: {}", e.getMessage());
+            }
+        }
+        return references;
+    }
+
+    /**
+     * 给系统提示词追加可引用编号上限，降低模型标注不存在的 [n] 的概率。
+     */
+    private static String withCitationGuard(String system, int maxIndex) {
+        if (maxIndex <= 0) {
+            return system + "\n本轮没有可引用的资料编号，请不要在回答中标注 [n]。\n";
+        }
+        return system + "\n本轮可引用编号仅限 [1] 至 [" + maxIndex
+                + "]，请勿引用不存在的编号；引用时只保留 [n] 本身，不要写成链接。\n";
+    }
+
+    /**
+     * 把引用列表格式化为提示词中的【可引用来源】清单。
+     */
+    private static String formatReferenceList(List<SourceReference> references) {
+        if (references == null || references.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("【可引用来源】（引用时在相应结论句末标注对应编号，如 [1]）\n");
+        for (SourceReference ref : references) {
+            sb.append("[").append(ref.getIndex()).append("] ");
+            if (SourceReference.TYPE_STRUCTURED.equals(ref.getType())) {
+                sb.append("结构化表「").append(ref.getTable()).append("」");
+                if (ref.getFileName() != null && !ref.getFileName().isBlank()) {
+                    sb.append("（来源文件：").append(ref.getFileName()).append("）");
+                }
+            } else {
+                sb.append(ref.getFileName());
+                if (ref.getChunkIndex() != null) {
+                    sb.append("（第 ").append(ref.getChunkIndex() + 1).append(" 个分片）");
+                }
+            }
+            sb.append("\n");
+        }
+        return sb.toString().strip();
     }
 
     // ---------------------------------------------------------------------
@@ -801,7 +995,7 @@ public class RagOrchestrator {
         return Integer.MAX_VALUE;
     }
 
-    private static List<String> emptyToNull(List<String> list) {
+    private static <T> List<T> emptyToNull(List<T> list) {
         return list == null || list.isEmpty() ? null : list;
     }
 
@@ -810,6 +1004,10 @@ public class RagOrchestrator {
             return "";
         }
         return text.length() <= max ? text : text.substring(0, max) + "…";
+    }
+
+    /** 向量上下文与对应的分片级引用（编号一一对应） */
+    private record ContextBundle(String context, List<SourceReference> references) {
     }
 
     private static String safe(String text) {

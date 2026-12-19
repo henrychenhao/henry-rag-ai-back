@@ -57,6 +57,16 @@ public interface ChatSessionService extends IService<ChatSession> {
     void saveMessage(Long sessionId, String role, String content);
 
     /**
+     * 保存一条带元信息的消息（助手回答可带 RagMeta JSON，便于历史会话还原引用与溯源片段）
+     *
+     * @param sessionId 会话ID
+     * @param role      user / assistant
+     * @param content   消息内容
+     * @param meta      元信息 JSON，可为空
+     */
+    void saveMessage(Long sessionId, String role, String content, String meta);
+
+    /**
      * 会话归属校验：存在且属于该用户
      *
      * @param sessionId 会话ID

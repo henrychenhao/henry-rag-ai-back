@@ -98,6 +98,7 @@ public class ToolCallingService {
 
         List<ToolCallTrace> traces = Collections.synchronizedList(new ArrayList<>());
         List<ExecutionRecord> records = Collections.synchronizedList(new ArrayList<>());
+        List<SourceReference> references = Collections.synchronizedList(new ArrayList<>());
         Map<String, ToolCallback> callbacks = new LinkedHashMap<>();
 
         if (!safeTables.isEmpty()) {
@@ -107,7 +108,7 @@ public class ToolCallingService {
                             + "按条件筛选、按姓名/班级/字段值精确查找记录等需要精确计算或精确匹配的问题。",
                     "question",
                     "用自然语言完整描述要查询的内容（保留人名、班级、条件等关键信息）",
-                    args -> runStructuredTool(args, safeTables, traces, records)));
+                    args -> runStructuredTool(args, safeTables, traces, records, references)));
         }
         callbacks.put(TOOL_SEARCH, buildStringTool(
                 TOOL_SEARCH,
@@ -115,7 +116,7 @@ public class ToolCallingService {
                         + "或需要引用文档原文的场景。",
                 "query",
                 "语义检索的问题或关键词",
-                args -> runSearchTool(args, safeScope, traces, records)));
+                args -> runSearchTool(args, safeScope, traces, records, references)));
 
         List<Message> messages = new ArrayList<>();
         messages.add(new SystemMessage(buildPlannerSystem(safeTables, extraHint)));
@@ -188,7 +189,8 @@ public class ToolCallingService {
         }
 
         return new ToolPlanOutcome(new ArrayList<>(traces),
-                buildCombinedContext(new ArrayList<>(records), directAnswer), directAnswer);
+                buildCombinedContext(new ArrayList<>(records), directAnswer),
+                directAnswer, new ArrayList<>(references));
     }
 
     // ---------------------------------------------------------------------
@@ -196,7 +198,8 @@ public class ToolCallingService {
     // ---------------------------------------------------------------------
 
     private String runStructuredTool(String arg, List<StructuredTableMeta> tables,
-                                     List<ToolCallTrace> traces, List<ExecutionRecord> records) {
+                                     List<ToolCallTrace> traces, List<ExecutionRecord> records,
+                                     List<SourceReference> references) {
         String input = arg == null ? "" : arg.strip();
         List<String> tableLabels = tables.stream()
                 .map(StructuredTableMeta::getDisplayName).distinct().toList();
@@ -230,6 +233,18 @@ public class ToolCallingService {
                 .map(StructuredTableMeta::getFileName)
                 .filter(f -> f != null && !f.isBlank())
                 .distinct().toList();
+        // 结构化查询也产出可引用来源：按命中表登记，附来源文件与命中行数
+        Set<String> usedNames = new LinkedHashSet<>(usedTables);
+        for (StructuredTableMeta table : tables) {
+            if (!usedNames.isEmpty() && table.getDisplayName() != null
+                    && !usedNames.contains(table.getDisplayName())) {
+                continue;
+            }
+            int refIndex = references.size() + 1;
+            String fileId = table.getFileId() == null ? null : String.valueOf(table.getFileId());
+            references.add(SourceReference.fromStructured(refIndex, table.getFileName(), fileId,
+                    table.getDisplayName(), result.getRowCount()));
+        }
         String output = "数据来源：结构化表「" + String.join("、", usedTables) + "」"
                 + (sourceFiles.isEmpty() ? "" : "；来源文件：" + String.join("、", sourceFiles))
                 + "\n生成的只读 SQL：\n" + result.getSql()
@@ -250,7 +265,8 @@ public class ToolCallingService {
     }
 
     private String runSearchTool(String arg, List<String> scopeFiles,
-                                 List<ToolCallTrace> traces, List<ExecutionRecord> records) {
+                                 List<ToolCallTrace> traces, List<ExecutionRecord> records,
+                                 List<SourceReference> references) {
         String query = arg == null ? "" : arg.strip();
         if (query.isBlank()) {
             String err = "缺少检索问题参数";
@@ -262,7 +278,7 @@ public class ToolCallingService {
         }
         List<Document> docs = searchVector(query, scopeFiles);
         List<String> sources = collectSources(docs);
-        String context = formatContext(docs);
+        String context = formatContext(docs, references);
         ToolCallTrace trace = ToolCallTrace.builder()
                 .name(TOOL_SEARCH).label(LABEL_SEARCH).args(query).success(true)
                 .retrievedCount(docs.size())
@@ -303,21 +319,33 @@ public class ToolCallingService {
         }
     }
 
-    private String formatContext(List<Document> docs) {
+    /**
+     * 拼装检索上下文，同时登记与【资料 n】编号一致的分片级引用；
+     * 多次检索时编号顺延，避免同一个 [n] 指向两段不同原文。
+     */
+    private String formatContext(List<Document> docs, List<SourceReference> references) {
         StringBuilder sb = new StringBuilder();
-        int index = 1;
+        int localChars = 0;
         for (Document doc : docs) {
             String text = doc.getText();
             if (text == null || text.isBlank()) {
                 continue;
             }
+            int index = references.size() + 1;
             String block = "【资料 " + index + "｜来源：" + docSource(doc) + "】\n"
                     + truncate(text, SEARCH_CHUNK_MAX_CHARS) + "\n\n";
-            if (sb.length() + block.length() > SEARCH_CONTEXT_MAX_CHARS) {
+            if (localChars + block.length() > SEARCH_CONTEXT_MAX_CHARS) {
                 break;
             }
             sb.append(block);
-            index++;
+            localChars += block.length();
+            Map<String, Object> metadata = doc.getMetadata();
+            String fileId = metadata != null && metadata.get("fileId") != null
+                    ? String.valueOf(metadata.get("fileId")) : null;
+            Integer chunkIndex = metadata != null && metadata.get("chunkIndex") instanceof Number n
+                    ? n.intValue() : null;
+            references.add(SourceReference.fromChunk(index, docSource(doc), fileId, chunkIndex,
+                    doc.getText(), doc.getScore()));
         }
         return sb.toString();
     }
