@@ -25,7 +25,7 @@ public class ChunkingService {
     private static final List<String> RECURSIVE_SEPARATORS = List.of(
             "\n\n", "\n", "。", "！", "？", "；", ". ", "! ", "? ", "; ", "，", ", ", " ");
 
-    private static final Pattern SENTENCE_BOUNDARY = Pattern.compile("[。！？!?；;]+|\\.(?=\\s|$)|\\n+");
+    static final Pattern SENTENCE_BOUNDARY = Pattern.compile("[。！？!?；;]+|\\.(?=\\s|$)|\\n+");
 
     private static final Pattern MARKDOWN_HEADING = Pattern.compile("^#{1,6}\\s+\\S.*");
 
@@ -410,7 +410,7 @@ public class ChunkingService {
         return chunks;
     }
 
-    private static boolean isHeadingLine(String line) {
+    static boolean isHeadingLine(String line) {
         String trimmed = line.strip();
         if (trimmed.isEmpty()) {
             return false;

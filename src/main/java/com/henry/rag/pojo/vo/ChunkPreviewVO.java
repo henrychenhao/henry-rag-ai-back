@@ -51,5 +51,11 @@ public class ChunkPreviewVO {
     /** 切分耗时（毫秒） */
     private Long elapsedMs;
 
+    /** 是否由智能推荐自动选择的策略 */
+    private Boolean auto;
+
+    /** 智能推荐结果（仅 strategy=AUTO 时返回） */
+    private ChunkRecommendationVO recommendation;
+
     private List<ChunkItemVO> chunks;
 }

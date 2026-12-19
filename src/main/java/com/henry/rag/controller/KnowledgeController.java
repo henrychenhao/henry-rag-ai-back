@@ -9,6 +9,7 @@ package com.henry.rag.controller;
  */
 
 import com.alibaba.fastjson2.JSON;
+import com.henry.rag.chunking.ChunkRecommender;
 import com.henry.rag.chunking.ChunkingOptions;
 import com.henry.rag.chunking.ChunkingService;
 import com.henry.rag.chunking.ChunkingStrategy;
@@ -20,7 +21,10 @@ import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.pojo.dto.QueryFileDTO;
 import com.henry.rag.pojo.vo.ChunkItemVO;
 import com.henry.rag.pojo.vo.ChunkPreviewVO;
+import com.henry.rag.pojo.vo.ChunkRecommendationVO;
 import com.henry.rag.service.AliOssFileService;
+import com.henry.rag.structured.StructuredDataService;
+import com.henry.rag.structured.StructuredTableMeta;
 import com.henry.rag.utils.AliOssUtil;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -36,7 +40,9 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -59,7 +65,13 @@ public class KnowledgeController {
     private ChunkingService chunkingService;
 
     @Autowired
+    private ChunkRecommender chunkRecommender;
+
+    @Autowired
     private AliOssFileService aliOssFileService;
+
+    @Autowired
+    private StructuredDataService structuredDataService;
 
     /**
      * 上传附件接口
@@ -78,13 +90,15 @@ public class KnowledgeController {
         if (files == null || files.isEmpty()) {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请上传文件");
         }
-        ChunkingOptions options = chunkOptions == null ? new ChunkingOptions() : chunkOptions;
-        try {
-            options.validate();
-        } catch (IllegalArgumentException e) {
-            return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
+        ChunkingOptions baseOptions = chunkOptions == null ? new ChunkingOptions() : chunkOptions;
+        boolean auto = baseOptions.isAuto();
+        if (!auto) {
+            try {
+                baseOptions.validate();
+            } catch (IllegalArgumentException e) {
+                return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
+            }
         }
-        ChunkingStrategy strategy = options.strategyEnum();
 
         // 上传文件
         for (MultipartFile file : files) {
@@ -106,26 +120,61 @@ public class KnowledgeController {
                 TikaDocumentReader reader = new TikaDocumentReader(file.getResource());
                 List<Document> documents = reader.read();
 
-                // 2. 按所选策略切分（内部已包含花名册班级标题感知改写）
+                // 2. strategy=AUTO 时按文档内容智能推荐最优策略与参数
+                ChunkingOptions options = baseOptions;
+                if (auto) {
+                    ChunkRecommendationVO recommendation = chunkRecommender.recommend(documents);
+                    if (recommendation == null) {
+                        return ResultUtils.error(ErrorCode.PARAMS_ERROR, "文件未解析到有效文本：" + originalFilename);
+                    }
+                    options = new ChunkingOptions();
+                    options.setStrategy(recommendation.getStrategy());
+                    options.setChunkSize(recommendation.getChunkSize());
+                    options.setChunkOverlap(recommendation.getChunkOverlap());
+                }
+
+                // 3. 按所选策略切分（内部已包含花名册班级标题感知改写）
                 List<Document> splitDocuments = chunkingService.split(documents, options);
                 if (splitDocuments.isEmpty()) {
                     return ResultUtils.error(ErrorCode.PARAMS_ERROR, "文件未解析到有效文本：" + originalFilename);
                 }
 
-                // 3. 向量化并保存向量 自动调用向量模型向量化方法
-                vectorStore.add(splitDocuments);
-
-                // 持久化到数据库（记录分片策略与分片数，便于列表展示与后续追溯）
+                // 4. 先落库拿到文件 ID，便于向量 metadata 携带 fileName / fileId 以支持动态知识库隔离
                 long currMillis = System.currentTimeMillis();
-                aliOssFileService.save(AliOssFile.builder()
+                AliOssFile fileRecord = AliOssFile.builder()
                         .fileName(originalFilename)
-                        .vectorId(JSON.toJSONString(splitDocuments.stream().map(Document::getId).collect(Collectors.toList())))
                         .url(url)
-                        .chunkStrategy(strategy.name())
+                        .chunkStrategy(options.strategyEnum().name())
                         .chunkCount(splitDocuments.size())
                         .createTime(new Date(currMillis))
                         .updateTime(new Date(currMillis))
-                        .build());
+                        .build();
+                aliOssFileService.save(fileRecord);
+                String fileId = String.valueOf(fileRecord.getId());
+
+                List<Document> enriched = new ArrayList<>(splitDocuments.size());
+                for (Document doc : splitDocuments) {
+                    Map<String, Object> metadata = doc.getMetadata() == null
+                            ? new HashMap<>() : new HashMap<>(doc.getMetadata());
+                    metadata.put("fileName", originalFilename);
+                    metadata.put("fileId", fileId);
+                    enriched.add(new Document(doc.getId(), doc.getText(), metadata));
+                }
+
+                // 5. 向量化并保存向量 自动调用向量模型向量化方法
+                vectorStore.add(enriched);
+
+                // 6. 回写向量 ID 列表（删除文件时按此清理向量）
+                fileRecord.setVectorId(JSON.toJSONString(enriched.stream().map(Document::getId).collect(Collectors.toList())));
+                fileRecord.setUpdateTime(new Date());
+                aliOssFileService.updateById(fileRecord);
+
+                // 7. 尝试抽取结构化表（花名册 / CSV），失败不影响上传与向量检索
+                String rawText = documents.stream()
+                        .map(Document::getText)
+                        .filter(t -> t != null && !t.isBlank())
+                        .collect(Collectors.joining("\n"));
+                structuredDataService.extractAndStore(Long.valueOf(fileRecord.getId()), originalFilename, rawText);
 
             } catch (IOException e) {
                 log.error("上传文件失败", e);
@@ -147,11 +196,14 @@ public class KnowledgeController {
     public BaseResponse<ChunkPreviewVO> previewChunks(@RequestParam(value = "file", required = false) MultipartFile file,
                                                       @RequestParam(value = "text", required = false) String text,
                                                       @ModelAttribute ChunkingOptions chunkOptions) {
-        ChunkingOptions options = chunkOptions == null ? new ChunkingOptions() : chunkOptions;
-        try {
-            options.validate();
-        } catch (IllegalArgumentException e) {
-            return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
+        ChunkingOptions requested = chunkOptions == null ? new ChunkingOptions() : chunkOptions;
+        boolean auto = requested.isAuto();
+        if (!auto) {
+            try {
+                requested.validate();
+            } catch (IllegalArgumentException e) {
+                return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
+            }
         }
 
         List<Document> documents;
@@ -167,6 +219,20 @@ public class KnowledgeController {
             documents.add(new Document(text));
         } else {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请选择要预览的文件");
+        }
+
+        // strategy=AUTO：先评估全部策略，按推荐结果确定实际策略与参数
+        ChunkRecommendationVO recommendation = null;
+        ChunkingOptions options = requested;
+        if (auto) {
+            recommendation = chunkRecommender.recommend(documents);
+            if (recommendation == null) {
+                return ResultUtils.error(ErrorCode.PARAMS_ERROR, "未解析到有效文本，暂不支持纯图片/扫描版文件");
+            }
+            options = new ChunkingOptions();
+            options.setStrategy(recommendation.getStrategy());
+            options.setChunkSize(recommendation.getChunkSize());
+            options.setChunkOverlap(recommendation.getChunkOverlap());
         }
 
         long begin = System.currentTimeMillis();
@@ -219,6 +285,8 @@ public class KnowledgeController {
                 .minChars(minChars == Integer.MAX_VALUE ? 0 : minChars)
                 .maxChars(maxChars)
                 .elapsedMs(elapsed)
+                .auto(auto)
+                .recommendation(recommendation)
                 .chunks(items)
                 .build();
         return ResultUtils.success(vo);
@@ -244,5 +312,17 @@ public class KnowledgeController {
     @GetMapping("/download")
     public BaseResponse downloadFiles(@RequestParam("ids") List<Long> ids) {
         return aliOssFileService.downloadFiles(ids);
+    }
+
+    @Operation(summary = "rebuildStructured", description = "为已上传的历史文档重建结构化表（从向量分片还原文本并抽取）")
+    @PostMapping("/structured/rebuild")
+    public BaseResponse<Map<String, Object>> rebuildStructuredData() {
+        return ResultUtils.success(structuredDataService.rebuildAll());
+    }
+
+    @Operation(summary = "listStructured", description = "查看已登记的结构化表")
+    @GetMapping("/structured/list")
+    public BaseResponse<List<StructuredTableMeta>> listStructuredData() {
+        return ResultUtils.success(structuredDataService.listTables(List.of()));
     }
 }

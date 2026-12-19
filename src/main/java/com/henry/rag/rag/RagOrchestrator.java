@@ -1,0 +1,637 @@
+package com.henry.rag.rag;
+
+import com.alibaba.fastjson2.JSON;
+import com.henry.rag.entity.AliOssFile;
+import com.henry.rag.mapper.AliOssFileMapper;
+import com.henry.rag.structured.StructuredQueryResult;
+import com.henry.rag.structured.StructuredQueryService;
+import com.henry.rag.structured.StructuredTableMeta;
+import jakarta.annotation.PreDestroy;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.PromptChatMemoryAdvisor;
+import org.springframework.ai.chat.client.advisor.SimpleLoggerAdvisor;
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.model.ChatModel;
+import org.springframework.ai.document.Document;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.stereotype.Service;
+import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
+
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * RAG 问答编排器：把一次提问按路由分派到三条执行链路。
+ *
+ * <ul>
+ *   <li><b>限定范围向量检索</b>：按 sources（显式勾选或自动定位）生成 Milvus 元数据过滤，
+ *       只在该范围内的分片里做 Top-K 召回，解决「勾了文档却仍答到别的文档」的问题；</li>
+ *   <li><b>结构化查询（Text-to-SQL）</b>：由 LLM 基于登记表结构生成只读 SQL，
+ *       经 {@link com.henry.rag.structured.SqlGuard} 校验后精确统计，失败自动降级向量检索；</li>
+ *   <li><b>Map-Reduce 总结</b>：取范围内全部（或尽可能多）分片，按字符预算分批并行提炼要点，
+ *       再把要点汇总为流式回答，解决 Top-K 覆盖不全导致的漏项、数错人数的问题。</li>
+ * </ul>
+ *
+ * <p>所有模式统一以 SSE 输出：先发一条 {@code event: meta}（路由模式、范围、召回数、SQL 等），
+ * 再逐 token 发 {@code event: message}。</p>
+ */
+@Slf4j
+@Service
+public class RagOrchestrator {
+
+    private static final int VECTOR_TOP_K = 20;
+    private static final double VECTOR_THRESHOLD = 0.1;
+
+    private static final int MAX_MAP_CHUNKS = 120;
+    private static final int VECTOR_CHUNK_MAX_CHARS = 1800;
+    private static final int MAP_CHUNK_MAX_CHARS = 1200;
+    private static final int MAP_BATCH_CHAR_BUDGET = 12000;
+    private static final int MAP_BATCH_MAX_CHUNKS = 12;
+    private static final int MAP_PARTIAL_MAX_CHARS = 700;
+    private static final int REDUCE_MAX_CHARS = 9000;
+    private static final int MAP_TIMEOUT_SECONDS = 120;
+    /** Map 并发线程数：与 DashScope 常规并发额度匹配，一次请求即可完成全部批次 */
+    private static final int MAP_CONCURRENCY = 4;
+
+    private static final String VECTOR_SYSTEM_TEMPLATE = """
+            你是「Henry RAG」知识库系统的智能问答助手。请严格依据下面提供的【知识库资料】回答用户问题：
+            1. 只使用资料中的信息作答，资料中没有的内容如实说明「知识库中未找到相关信息」，不要编造；
+            2. 涉及数字、名单、班级等事实时逐条核对资料，避免遗漏或张冠李戴；
+            3. 回答简洁、专业、直接，使用中文，不使用表情符号；
+            4. 回答末尾另起一行注明引用来源，格式为「来源：文件名」；
+            5. 当【知识库资料】与问题相关时必须只依据资料作答；若资料明显不相关（例如限定文档中根本没有该主题），直接回答未找到相关信息，不要用历史对话中的旧结论充数。
+            今天的日期：%s
+
+            【知识库资料】
+            %s
+            """;
+
+    private static final String MAP_SYSTEM_PROMPT = """
+            你是资料提炼助手。请阅读给定的一个文档批次（注意：这只是全文的一部分，不是完整文档），围绕用户问题提炼本批内容的要点。
+            要求：
+            1. 只依据片段原文，不要编造；可以照抄原文中的数字、条款编号、人名、班级、时间，但不要根据局部片段推算总人数、总数、占比等全局统计值；
+            2. 重点提取：本批涉及的主题/结构、对象（班级、章节、条款）名称、关键规则或事实；
+            3. 分条简洁列出，不超过 300 字；若片段与问题无关，只输出：无关；
+            4. 不要写开场白和总结语。
+            """;
+
+    private static final String REDUCE_SYSTEM_TEMPLATE = """
+            你是「Henry RAG」知识库系统的智能问答助手。下面提供了从知识库分批提炼出的要点，请基于这些要点完整、准确地回答用户问题：
+            1. 覆盖各批要点中的关键信息，不要遗漏重要条款、关键规则；要点间如有重复请合并；
+            2. 各批要点只是文档局部片段，若存在局部统计口径不一致，不要拼接出矛盾的总数，可说明以明细为准或只描述范围；
+            3. 不要编造要点中不存在的信息；若要点均无关，如实说明知识库中没有找到相关内容；
+            4. 结构清晰，可用分点或小标题；使用中文，不使用表情符号；
+            5. 回答末尾注明参考来源文件名。
+            今天的日期：%s
+
+            【分批提炼要点】
+            %s
+            """;
+
+    private final ChatClient memoryClient;
+    private final ChatClient statelessClient;
+    private final VectorStore vectorStore;
+    private final QueryRouter queryRouter;
+    private final StructuredQueryService structuredQueryService;
+    private final AliOssFileMapper aliOssFileMapper;
+    private final ExecutorService mapExecutor;
+
+    public RagOrchestrator(ChatModel chatModel, ChatMemory chatMemory, VectorStore vectorStore,
+                           QueryRouter queryRouter, StructuredQueryService structuredQueryService,
+                           AliOssFileMapper aliOssFileMapper) {
+        this.memoryClient = ChatClient.builder(chatModel)
+                .defaultAdvisors(
+                        PromptChatMemoryAdvisor.builder(chatMemory).build(),
+                        SimpleLoggerAdvisor.builder().build())
+                .build();
+        this.statelessClient = ChatClient.builder(chatModel).build();
+        this.vectorStore = vectorStore;
+        this.queryRouter = queryRouter;
+        this.structuredQueryService = structuredQueryService;
+        this.aliOssFileMapper = aliOssFileMapper;
+        this.mapExecutor = Executors.newFixedThreadPool(MAP_CONCURRENCY, r -> {
+            Thread t = new Thread(r, "rag-map-worker");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        mapExecutor.shutdownNow();
+    }
+
+    /**
+     * 回答入口：先路由，再分派到对应执行链路。
+     */
+    public Flux<ServerSentEvent<String>> answer(String question, List<String> sources, String conversationId) {
+        String q = question == null ? "" : question.strip();
+        RouteDecision decision;
+        try {
+            decision = queryRouter.route(q, sources);
+        } catch (Exception e) {
+            log.warn("查询路由失败，降级为全库向量检索: {}", e.getMessage());
+            decision = RouteDecision.builder()
+                    .mode(RagMode.VECTOR)
+                    .scopeFiles(List.of())
+                    .scopeSource("all")
+                    .reason("路由异常，已降级为全库向量检索")
+                    .build();
+        }
+        if (decision.isScopeUnavailable()) {
+            RagMeta meta = RagMeta.builder()
+                    .mode(RagMode.SCOPED_VECTOR.getCode())
+                    .modeLabel(RagMode.SCOPED_VECTOR.getLabel())
+                    .reason(decision.getReason())
+                    .scopeSource("selected")
+                    .build();
+            return Flux.just(metaEvent(meta), tokenEvent(decision.getReason()), doneEvent());
+        }
+        return switch (decision.getMode()) {
+            case STRUCTURED_SQL -> structuredAnswer(q, decision, conversationId);
+            case MAP_REDUCE -> mapReduceAnswer(q, decision, conversationId);
+            default -> vectorAnswer(q, decision, conversationId);
+        };
+    }
+
+    // ---------------------------------------------------------------------
+    // 链路 1：向量检索（可带范围过滤）
+    // ---------------------------------------------------------------------
+
+    private Flux<ServerSentEvent<String>> vectorAnswer(String question, RouteDecision decision, String conversationId) {
+        List<Document> docs = retrieveVectorDocs(question, decision.getScopeFiles());
+        List<Document> dedup = dedupeById(docs);
+        List<String> sources = collectSources(dedup);
+
+        RagMeta meta = RagMeta.builder()
+                .mode(decision.getMode().getCode())
+                .modeLabel(decision.getMode().getLabel())
+                .reason(decision.getReason())
+                .scopeSource(decision.getScopeSource())
+                .scopeFiles(emptyToNull(decision.getScopeFiles()))
+                .sources(sources.isEmpty() ? null : sources)
+                .retrievedCount(dedup.size())
+                .fallbackNote(decision.getFallbackNote())
+                .build();
+
+        if (dedup.isEmpty()) {
+            String reply = decision.getScopeFiles().isEmpty()
+                    ? "知识库中暂未检索到与这个问题相关的内容。请确认文档已上传并完成向量化，或换个问法再试。"
+                    : "在所选文档「" + String.join("、", decision.getScopeFiles())
+                    + "」中未检索到与这个问题相关的内容，请确认内容是否在该文档中。";
+            return Flux.just(metaEvent(meta), tokenEvent(reply), doneEvent());
+        }
+
+        String context = formatContext(dedup);
+        String system = VECTOR_SYSTEM_TEMPLATE.formatted(LocalDate.now(), context);
+        Flux<ServerSentEvent<String>> body = memoryClient.prompt()
+                .system(system)
+                .user(question)
+                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+                .stream()
+                .content()
+                .filter(Objects::nonNull)
+                .map(RagOrchestrator::tokenEvent)
+                .onErrorResume(e -> {
+                    log.error("向量问答生成失败", e);
+                    return Flux.just(tokenEvent("\n\n（生成回答时出现异常，请稍后重试）"));
+                });
+        return Flux.concat(Flux.just(metaEvent(meta)), body);
+    }
+
+    private List<Document> retrieveVectorDocs(String question, List<String> scopeFiles) {
+        String filter = ScopeFilterBuilder.build(scopeFiles);
+        List<Document> docs = searchVector(question, filter, VECTOR_TOP_K, VECTOR_THRESHOLD);
+        if ((docs == null || docs.isEmpty()) && filter != null) {
+            // 相似度阈值可能导致范围内召回为空，放宽阈值再试一次
+            docs = searchVector(question, filter, VECTOR_TOP_K, 0.0);
+        }
+        return docs == null ? List.of() : docs;
+    }
+
+    private List<Document> searchVector(String query, String filter, int topK, double threshold) {
+        try {
+            SearchRequest.Builder builder = SearchRequest.builder()
+                    .query(query)
+                    .topK(topK)
+                    .similarityThreshold(threshold);
+            if (filter != null) {
+                builder.filterExpression(filter);
+            }
+            return vectorStore.similaritySearch(builder.build());
+        } catch (Exception e) {
+            log.warn("向量检索失败: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    private String formatContext(List<Document> docs) {
+        StringBuilder sb = new StringBuilder();
+        int totalChars = 0;
+        int index = 1;
+        for (Document doc : docs) {
+            String text = doc.getText();
+            if (text == null || text.isBlank()) {
+                continue;
+            }
+            if (text.length() > VECTOR_CHUNK_MAX_CHARS) {
+                text = text.substring(0, VECTOR_CHUNK_MAX_CHARS) + "…";
+            }
+            String block = "【资料 " + index + "｜来源：" + docSource(doc) + "】\n" + text + "\n\n";
+            if (totalChars + block.length() > REDUCE_MAX_CHARS + 4000) {
+                break;
+            }
+            sb.append(block);
+            totalChars += block.length();
+            index++;
+        }
+        return sb.toString();
+    }
+
+    // ---------------------------------------------------------------------
+    // 链路 2：结构化查询（Text-to-SQL）
+    // ---------------------------------------------------------------------
+
+    private Flux<ServerSentEvent<String>> structuredAnswer(String question, RouteDecision decision, String conversationId) {
+        List<StructuredTableMeta> tables = decision.getStructuredTables();
+        StructuredQueryResult result = structuredQueryService.execute(question, tables);
+        if (result == null || !result.isSuccess()) {
+            String error = result == null ? "未知错误" : result.getError();
+            log.warn("结构化查询失败，降级为向量检索: {}", error);
+            RagMode fallbackMode = decision.getScopeFiles().isEmpty() ? RagMode.VECTOR : RagMode.SCOPED_VECTOR;
+            RouteDecision fallback = RouteDecision.builder()
+                    .mode(fallbackMode)
+                    .scopeFiles(decision.getScopeFiles())
+                    .scopeSource(decision.getScopeSource())
+                    .reason("识别为统计/查询类问题，但结构化查询未能完成，已降级为向量检索；" + decision.getReason())
+                    .fallbackNote("结构化查询未成功（" + safe(error) + "），已自动降级为向量检索，结果可能不如 SQL 精确。")
+                    .build();
+            return vectorAnswer(question, fallback, conversationId);
+        }
+
+        RagMeta meta = RagMeta.builder()
+                .mode(RagMode.STRUCTURED_SQL.getCode())
+                .modeLabel(RagMode.STRUCTURED_SQL.getLabel())
+                .reason(decision.getReason())
+                .scopeSource(decision.getScopeSource())
+                .scopeFiles(emptyToNull(decision.getScopeFiles()))
+                .sql(result.getSql())
+                .rowCount(result.getRowCount())
+                .tables(result.getTables())
+                .fallbackNote(decision.getFallbackNote())
+                .build();
+
+        String system = """
+                你是「Henry RAG」知识库系统的智能问答助手。系统已经通过只读 SQL 从结构化数据库中得到精确结果，请严格依据查询结果回答用户问题：
+                1. 数字、名单、统计结果必须与查询结果完全一致，不得改动、遗漏或编造；
+                2. 若查询结果为空，如实说明数据库中没有查到符合条件的数据；
+                3. 回答简洁、专业、直接，使用中文，不使用表情符号；必要时可简要说明统计口径；
+                4. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论。
+                今天的日期：%s
+
+                【已执行 SQL】
+                %s
+
+                【查询结果（共 %d 行）】
+                %s
+                """.formatted(LocalDate.now(), result.getSql(), result.getRowCount(),
+                StructuredQueryService.toMarkdownTable(result));
+
+        Flux<ServerSentEvent<String>> body = memoryClient.prompt()
+                .system(system)
+                .user(question)
+                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+                .stream()
+                .content()
+                .filter(Objects::nonNull)
+                .map(RagOrchestrator::tokenEvent)
+                .onErrorResume(e -> {
+                    log.error("结构化查询回答生成失败", e);
+                    // 极端情况下模型生成失败，直接用模板兜底给出精确结果
+                    String fallbackReply = buildStructuredFallbackReply(result);
+                    return Flux.just(tokenEvent(fallbackReply));
+                });
+        return Flux.concat(Flux.just(metaEvent(meta)), body);
+    }
+
+    private static String buildStructuredFallbackReply(StructuredQueryResult result) {
+        if (result.getRowCount() == 0) {
+            return "数据库中未查询到符合条件的数据。";
+        }
+        String table = StructuredQueryService.toMarkdownTable(result);
+        return "查询到 " + result.getRowCount() + " 行结果：\n\n" + table;
+    }
+
+    // ---------------------------------------------------------------------
+    // 链路 3：Map-Reduce 全文总结
+    // ---------------------------------------------------------------------
+
+    private Flux<ServerSentEvent<String>> mapReduceAnswer(String question, RouteDecision decision, String conversationId) {
+        List<Document> chunks = retrieveScopeChunks(question, decision.getScopeFiles());
+        List<Document> dedup = dedupeById(chunks);
+        dedup.sort(Comparator.comparing(this::docSource).thenComparingInt(RagOrchestrator::chunkIndex));
+
+        boolean truncated = dedup.size() > MAX_MAP_CHUNKS;
+        List<Document> selected = truncated ? selectChunksRoundRobin(dedup, MAX_MAP_CHUNKS) : dedup;
+        if (selected.size() <= 1) {
+            // 只有单个分片无需分批，直接走向量问答
+            return vectorAnswer(question, decision, conversationId);
+        }
+        List<List<Document>> batches = buildBatches(selected);
+        List<String> sources = collectSources(selected);
+
+        RagMeta meta = RagMeta.builder()
+                .mode(RagMode.MAP_REDUCE.getCode())
+                .modeLabel(RagMode.MAP_REDUCE.getLabel())
+                .reason(decision.getReason())
+                .scopeSource(decision.getScopeSource())
+                .scopeFiles(emptyToNull(decision.getScopeFiles()))
+                .sources(sources.isEmpty() ? null : sources)
+                .chunkCount(selected.size())
+                .batchCount(batches.size())
+                .truncated(truncated)
+                .fallbackNote(decision.getFallbackNote())
+                .build();
+
+        // meta 立即下发，Map 阶段在弹性线程池中阻塞执行，完成后接 Reduce 流式输出
+        Flux<ServerSentEvent<String>> body = Flux.defer(() -> {
+                    List<String> partials = runMapBatches(question, batches);
+                    String combined = String.join("\n\n", partials);
+                    if (combined.isBlank()) {
+                        combined = selected.stream()
+                                .map(d -> "【" + docSource(d) + "】\n" + truncate(d.getText(), 800))
+                                .reduce(new StringBuilder(), (sb, t) -> sb.append(t).append("\n"), StringBuilder::append)
+                                .toString();
+                    }
+                    if (combined.length() > REDUCE_MAX_CHARS) {
+                        combined = combined.substring(0, REDUCE_MAX_CHARS) + "\n…（要点过长，已截断）";
+                    }
+                    String system = REDUCE_SYSTEM_TEMPLATE.formatted(LocalDate.now(), combined);
+                    return memoryClient.prompt()
+                            .system(system)
+                            .user(question)
+                            .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+                            .stream()
+                            .content()
+                            .filter(Objects::nonNull)
+                            .map(RagOrchestrator::tokenEvent)
+                            .onErrorResume(e -> {
+                                log.error("Map-Reduce 汇总生成失败", e);
+                                return Flux.just(tokenEvent("\n\n（汇总回答生成时出现异常，请稍后重试）"));
+                            });
+                })
+                .subscribeOn(Schedulers.boundedElastic());
+        return Flux.concat(Flux.just(metaEvent(meta)), body);
+    }
+
+    /**
+     * 取范围内分片：按文件登记的 chunk_count 估算总量，用 similarityThresholdAll + topK 拉取全部，
+     * 而不是只取 Top-20，保证总结类问题覆盖完整。
+     */
+    private List<Document> retrieveScopeChunks(String question, List<String> scopeFiles) {
+        int total = estimateChunkTotal(scopeFiles);
+        int topK = Math.min(Math.max(total > 0 ? total : 200, 20), 500);
+        try {
+            SearchRequest.Builder builder = SearchRequest.builder()
+                    .query(question)
+                    .topK(topK)
+                    .similarityThresholdAll();
+            String filter = ScopeFilterBuilder.build(scopeFiles);
+            if (filter != null) {
+                builder.filterExpression(filter);
+            }
+            List<Document> docs = vectorStore.similaritySearch(builder.build());
+            return docs == null ? List.of() : docs;
+        } catch (Exception e) {
+            log.warn("Map-Reduce 取全量分片失败: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    private int estimateChunkTotal(List<String> scopeFiles) {
+        try {
+            List<AliOssFile> files = aliOssFileMapper.selectList(null);
+            if (files == null) {
+                return 200;
+            }
+            Set<String> scope = scopeFiles == null ? null : new LinkedHashSet<>(scopeFiles);
+            int total = 0;
+            for (AliOssFile file : files) {
+                if (scope != null && !scope.contains(file.getFileName())) {
+                    continue;
+                }
+                if (file.getChunkCount() != null && file.getChunkCount() > 0) {
+                    total += file.getChunkCount();
+                } else if (file.getVectorId() != null && file.getVectorId().startsWith("[")) {
+                    try {
+                        total += JSON.parseArray(file.getVectorId()).size();
+                    } catch (Exception ignore) {
+                        total += 20;
+                    }
+                } else {
+                    total += 20;
+                }
+            }
+            return total > 0 ? total : 200;
+        } catch (Exception e) {
+            return 200;
+        }
+    }
+
+    /**
+     * 超过上限时在各来源之间轮流取样，避免某一篇大文档挤占其他文档的覆盖。
+     */
+    private List<Document> selectChunksRoundRobin(List<Document> sorted, int max) {
+        Map<String, List<Document>> groups = new LinkedHashMap<>();
+        for (Document doc : sorted) {
+            groups.computeIfAbsent(docSource(doc), k -> new ArrayList<>()).add(doc);
+        }
+        List<Document> selected = new ArrayList<>(max);
+        int index = 0;
+        while (selected.size() < max) {
+            boolean any = false;
+            for (List<Document> group : groups.values()) {
+                if (index < group.size()) {
+                    selected.add(group.get(index));
+                    any = true;
+                    if (selected.size() >= max) {
+                        break;
+                    }
+                }
+            }
+            if (!any) {
+                break;
+            }
+            index++;
+        }
+        return selected;
+    }
+
+    private List<List<Document>> buildBatches(List<Document> chunks) {
+        List<List<Document>> batches = new ArrayList<>();
+        List<Document> current = new ArrayList<>();
+        int currentChars = 0;
+        for (Document doc : chunks) {
+            String text = doc.getText() == null ? "" : doc.getText();
+            int len = Math.min(text.length(), MAP_CHUNK_MAX_CHARS);
+            if (!current.isEmpty() && (currentChars + len > MAP_BATCH_CHAR_BUDGET
+                    || current.size() >= MAP_BATCH_MAX_CHUNKS)) {
+                batches.add(current);
+                current = new ArrayList<>();
+                currentChars = 0;
+            }
+            current.add(doc);
+            currentChars += len;
+        }
+        if (!current.isEmpty()) {
+            batches.add(current);
+        }
+        return batches;
+    }
+
+    private List<String> runMapBatches(String question, List<List<Document>> batches) {
+        List<CompletableFuture<String>> futures = new ArrayList<>(batches.size());
+        for (int i = 0; i < batches.size(); i++) {
+            final int batchNo = i + 1;
+            final List<Document> batch = batches.get(i);
+            futures.add(CompletableFuture.supplyAsync(
+                    () -> mapBatch(question, batchNo, batches.size(), batch), mapExecutor));
+        }
+        List<String> partials = new ArrayList<>();
+        for (int i = 0; i < futures.size(); i++) {
+            try {
+                String partial = futures.get(i).get(MAP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                if (partial != null && !partial.isBlank() && !"无关".equals(partial.strip())) {
+                    partials.add("【批次 " + (i + 1) + "】\n" + truncate(partial.strip(), MAP_PARTIAL_MAX_CHARS));
+                }
+            } catch (Exception e) {
+                log.warn("Map 批次 {} 提炼失败: {}", i + 1, e.getMessage());
+            }
+        }
+        return partials;
+    }
+
+    private String mapBatch(String question, int batchNo, int totalBatches, List<Document> batch) {
+        StringBuilder content = new StringBuilder();
+        for (Document doc : batch) {
+            content.append("（来源：").append(docSource(doc)).append("）\n")
+                    .append(truncate(doc.getText(), MAP_CHUNK_MAX_CHARS))
+                    .append("\n\n");
+        }
+        try {
+            return statelessClient.prompt()
+                    .system(MAP_SYSTEM_PROMPT)
+                    .user("用户问题：" + question + "\n\n文档批次：" + batchNo + "/" + totalBatches
+                            + "（仅代表文档的一部分）\n\n资料片段：\n" + content)
+                    .call()
+                    .content();
+        } catch (Exception e) {
+            log.warn("Map 批次 {} 调用模型失败: {}", batchNo, e.getMessage());
+            return "";
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 公共工具
+    // ---------------------------------------------------------------------
+
+    private static ServerSentEvent<String> metaEvent(RagMeta meta) {
+        return ServerSentEvent.<String>builder()
+                .event("meta")
+                .data(JSON.toJSONString(meta))
+                .build();
+    }
+
+    private static ServerSentEvent<String> tokenEvent(String token) {
+        return ServerSentEvent.<String>builder()
+                .event("message")
+                .data(token == null ? "" : token)
+                .build();
+    }
+
+    private static ServerSentEvent<String> doneEvent() {
+        return ServerSentEvent.<String>builder().event("done").data("[DONE]").build();
+    }
+
+    private static List<Document> dedupeById(List<Document> docs) {
+        if (docs == null || docs.isEmpty()) {
+            return new ArrayList<>();
+        }
+        Map<String, Document> map = new LinkedHashMap<>();
+        for (Document doc : docs) {
+            if (doc == null || doc.getText() == null || doc.getText().isBlank()) {
+                continue;
+            }
+            String key = doc.getId() == null ? doc.getText().hashCode() + "" : doc.getId();
+            map.putIfAbsent(key, doc);
+        }
+        return new ArrayList<>(map.values());
+    }
+
+    private List<String> collectSources(List<Document> docs) {
+        Set<String> sources = new LinkedHashSet<>();
+        for (Document doc : docs) {
+            String source = docSource(doc);
+            if (source != null && !source.isBlank()) {
+                sources.add(source);
+            }
+        }
+        return new ArrayList<>(sources);
+    }
+
+    private String docSource(Document doc) {
+        Map<String, Object> metadata = doc.getMetadata();
+        if (metadata != null) {
+            Object fileName = metadata.get("fileName");
+            if (fileName != null && !String.valueOf(fileName).isBlank()) {
+                return String.valueOf(fileName);
+            }
+            Object source = metadata.get("source");
+            if (source != null && !String.valueOf(source).isBlank()) {
+                return String.valueOf(source);
+            }
+        }
+        return "未知来源";
+    }
+
+    private static int chunkIndex(Document doc) {
+        Map<String, Object> metadata = doc.getMetadata();
+        if (metadata != null && metadata.get("chunkIndex") instanceof Number n) {
+            return n.intValue();
+        }
+        return Integer.MAX_VALUE;
+    }
+
+    private static List<String> emptyToNull(List<String> list) {
+        return list == null || list.isEmpty() ? null : list;
+    }
+
+    private static String truncate(String text, int max) {
+        if (text == null) {
+            return "";
+        }
+        return text.length() <= max ? text : text.substring(0, max) + "…";
+    }
+
+    private static String safe(String text) {
+        if (text == null || text.isBlank()) {
+            return "未知错误";
+        }
+        return text.length() > 120 ? text.substring(0, 120) + "…" : text;
+    }
+}

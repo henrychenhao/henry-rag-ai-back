@@ -10,7 +10,10 @@ import lombok.Data;
 @Data
 public class ChunkingOptions {
 
-    /** 分片策略枚举名，缺省为 DEFAULT_TOKEN */
+    /** 智能推荐标记：由服务端根据文档内容自动评估并选择最优策略与参数 */
+    public static final String AUTO = "AUTO";
+
+    /** 分片策略枚举名，缺省为 DEFAULT_TOKEN；传 AUTO 表示智能推荐 */
     private String strategy;
 
     /** 分片长度：DEFAULT_TOKEN 策略为 Token 数，其余策略为字符数 */
@@ -18,6 +21,11 @@ public class ChunkingOptions {
 
     /** 相邻分片重叠长度（字符数），仅部分策略支持 */
     private Integer chunkOverlap;
+
+    /** 是否请求智能推荐（strategy=AUTO） */
+    public boolean isAuto() {
+        return strategy != null && AUTO.equalsIgnoreCase(strategy.trim());
+    }
 
     public ChunkingStrategy strategyEnum() {
         if (strategy == null || strategy.isBlank()) {

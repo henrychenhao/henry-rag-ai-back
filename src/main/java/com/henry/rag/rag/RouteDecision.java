@@ -1,0 +1,38 @@
+package com.henry.rag.rag;
+
+import com.henry.rag.structured.StructuredTableMeta;
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.util.List;
+
+/**
+ * 查询路由决策结果
+ */
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class RouteDecision {
+    private RagMode mode;
+
+    /** 生效的文档范围（文件名）；为空表示全部知识库 */
+    private List<String> scopeFiles;
+
+    /** 范围来源：selected（显式勾选）/ auto（按问题自动定位）/ all（全部） */
+    private String scopeSource;
+
+    /** 路由原因（展示给使用人） */
+    private String reason;
+
+    /** 显式勾选的文档均已不存在 */
+    private boolean scopeUnavailable;
+
+    /** 结构化查询候选表（仅 STRUCTURED_SQL 模式有值） */
+    private List<StructuredTableMeta> structuredTables;
+
+    /** 降级说明（如 SQL 失败降级到向量检索） */
+    private String fallbackNote;
+}

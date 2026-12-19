@@ -114,3 +114,22 @@ CREATE TABLE `sensitive_category` (
                                       `status` VARCHAR(50) COMMENT '状态',
                                       PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='敏感词分类表';
+
+-- ----------------------------
+-- Table structure for structured_data
+-- ----------------------------
+CREATE TABLE IF NOT EXISTS `structured_data` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键',
+  `file_id` BIGINT NOT NULL COMMENT '来源文件ID',
+  `table_name` VARCHAR(64) NOT NULL COMMENT '结构化表名',
+  `display_name` VARCHAR(255) NULL COMMENT '展示名称',
+  `description` VARCHAR(1000) NULL COMMENT '表说明',
+  `field_info` TEXT NULL COMMENT '字段信息JSON',
+  `row_count` INT NULL COMMENT '数据行数',
+  `table_created` TINYINT(1) DEFAULT 1 COMMENT '物理表是否已创建',
+  `create_time` DATETIME NULL,
+  `update_time` DATETIME NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_table_name` (`table_name`),
+  KEY `idx_file_id` (`file_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='结构化数据注册表';

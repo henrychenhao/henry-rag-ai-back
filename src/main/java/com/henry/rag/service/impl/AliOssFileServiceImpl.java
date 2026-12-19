@@ -11,6 +11,7 @@ import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.pojo.dto.QueryFileDTO;
 import com.henry.rag.service.AliOssFileService;
 import com.henry.rag.mapper.AliOssFileMapper;
+import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.utils.AliOssUtil;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -36,6 +37,9 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
 
     @Autowired
     private AliOssUtil aliOssUtil;
+
+    @Autowired
+    private StructuredDataService structuredDataService;
 
 
     /**
@@ -65,6 +69,7 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
             List<String> vectorIds = JSON.parseArray(aliOssFile.getVectorId(), String.class);
             vectorStore.delete(vectorIds);
             aliOssUtil.deleteOss(aliOssFile.getUrl());
+            structuredDataService.deleteByFileId(Long.valueOf(aliOssFile.getId()));
         }
 
         return ResultUtils.success("成功删除"+ count + "个文件");
