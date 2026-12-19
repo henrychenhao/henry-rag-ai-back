@@ -15,7 +15,7 @@ import java.util.List;
 @NoArgsConstructor
 @AllArgsConstructor
 public class RagMeta {
-    /** 模式编码：vector / scoped_vector / structured_sql / map_reduce */
+    /** 模式编码：vector / scoped_vector / structured_sql / map_reduce / tool_calling */
     private String mode;
     /** 模式中文名 */
     private String modeLabel;
@@ -41,6 +41,8 @@ public class RagMeta {
     private Integer batchCount;
     /** 是否因超限截断 */
     private Boolean truncated;
+    /** Tool Calling 兜底：每次工具调用的轨迹 */
+    private List<ToolCallTrace> tools;
     /** 降级说明 */
     private String fallbackNote;
 }

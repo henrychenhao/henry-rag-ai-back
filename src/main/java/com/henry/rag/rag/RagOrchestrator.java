@@ -3,6 +3,7 @@ package com.henry.rag.rag;
 import com.alibaba.fastjson2.JSON;
 import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.mapper.AliOssFileMapper;
+import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.structured.StructuredQueryResult;
 import com.henry.rag.structured.StructuredQueryService;
 import com.henry.rag.structured.StructuredTableMeta;
@@ -44,7 +45,10 @@ import java.util.concurrent.TimeUnit;
  *   <li><b>结构化查询（Text-to-SQL）</b>：由 LLM 基于登记表结构生成只读 SQL，
  *       经 {@link com.henry.rag.structured.SqlGuard} 校验后精确统计，失败自动降级向量检索；</li>
  *   <li><b>Map-Reduce 总结</b>：取范围内全部（或尽可能多）分片，按字符预算分批并行提炼要点，
- *       再把要点汇总为流式回答，解决 Top-K 覆盖不全导致的漏项、数错人数的问题。</li>
+ *       再把要点汇总为流式回答，解决 Top-K 覆盖不全导致的漏项、数错人数的问题；</li>
+ *   <li><b>Tool Calling 兜底</b>：规则路由置信度不足（低置信度数据查询、向量零召回、规则化 SQL 失败）时，
+ *       把 {@code queryStructuredData} / {@code searchKnowledgeBase} 工具交给大模型自主选择并执行，
+ *       再由工具结果生成最终回答。</li>
  * </ul>
  *
  * <p>所有模式统一以 SSE 输出：先发一条 {@code event: meta}（路由模式、范围、召回数、SQL 等），
@@ -105,16 +109,33 @@ public class RagOrchestrator {
             %s
             """;
 
+    private static final String TOOL_ANSWER_SYSTEM_TEMPLATE = """
+            你是「Henry RAG」知识库系统的智能问答助手。系统已通过 Tool Calling 为本次问题选择了工具并得到以下结果，请严格依据【工具调用结果】回答用户问题：
+            1. 只使用工具结果中的信息作答；工具结果为空或失败时如实说明「知识库中未找到相关信息」，不要编造；
+            2. 数字、名单、统计结果必须与工具结果完全一致，不得改动、遗漏或编造；
+            3. 回答简洁、专业、直接，使用中文，不使用表情符号；
+            4. 回答末尾另起一行注明引用来源，格式为「来源：文件名」，文件名必须取自本轮工具结果中标注的「来源文件」或「来源：」，不得标注「MEMORY」；若未找到相关信息则不要注明来源；
+            5. 只依据下面的工具结果作答，不要复述历史对话中的旧结论；
+            6. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论。
+            今天的日期：%s
+
+            【工具调用结果】
+            %s
+            """;
+
     private final ChatClient memoryClient;
     private final ChatClient statelessClient;
     private final VectorStore vectorStore;
     private final QueryRouter queryRouter;
     private final StructuredQueryService structuredQueryService;
+    private final StructuredDataService structuredDataService;
+    private final ToolCallingService toolCallingService;
     private final AliOssFileMapper aliOssFileMapper;
     private final ExecutorService mapExecutor;
 
     public RagOrchestrator(ChatModel chatModel, ChatMemory chatMemory, VectorStore vectorStore,
                            QueryRouter queryRouter, StructuredQueryService structuredQueryService,
+                           StructuredDataService structuredDataService, ToolCallingService toolCallingService,
                            AliOssFileMapper aliOssFileMapper) {
         this.memoryClient = ChatClient.builder(chatModel)
                 .defaultAdvisors(
@@ -125,6 +146,8 @@ public class RagOrchestrator {
         this.vectorStore = vectorStore;
         this.queryRouter = queryRouter;
         this.structuredQueryService = structuredQueryService;
+        this.structuredDataService = structuredDataService;
+        this.toolCallingService = toolCallingService;
         this.aliOssFileMapper = aliOssFileMapper;
         this.mapExecutor = Executors.newFixedThreadPool(MAP_CONCURRENCY, r -> {
             Thread t = new Thread(r, "rag-map-worker");
@@ -170,7 +193,8 @@ public class RagOrchestrator {
         return switch (decision.getMode()) {
             case STRUCTURED_SQL -> structuredAnswer(q, decision, memoryId);
             case MAP_REDUCE -> mapReduceAnswer(q, decision, memoryId);
-            default -> vectorAnswer(q, decision, memoryId);
+            case TOOL_CALLING -> toolCallingAnswer(q, decision, memoryId, null);
+            default -> vectorAnswer(q, decision, memoryId, true);
         };
     }
 
@@ -193,10 +217,34 @@ public class RagOrchestrator {
     // 链路 1：向量检索（可带范围过滤）
     // ---------------------------------------------------------------------
 
-    private Flux<ServerSentEvent<String>> vectorAnswer(String question, RouteDecision decision, String conversationId) {
+    private Flux<ServerSentEvent<String>> vectorAnswer(String question, RouteDecision decision,
+                                                       String conversationId, boolean allowToolFallback) {
         List<Document> docs = retrieveVectorDocs(question, decision.getScopeFiles());
         List<Document> dedup = dedupeById(docs);
         List<String> sources = collectSources(dedup);
+
+        if (dedup.isEmpty() && allowToolFallback) {
+            // 向量零召回兜底：若范围内存在结构化表，交由 Tool Calling 让模型自主选择工具再试
+            List<StructuredTableMeta> tables = decision.getStructuredTables() != null
+                    ? decision.getStructuredTables()
+                    : structuredDataService.listTables(decision.getScopeFiles());
+            if (!tables.isEmpty()) {
+                String detail = decision.getScopeFiles().isEmpty()
+                        ? "向量检索未召回相关分片，但知识库中存在结构化数据表，切换为 Tool Calling 兜底路由"
+                        : "在所选文档中向量检索未召回相关分片，但存在结构化数据表，切换为 Tool Calling 兜底路由";
+                RouteDecision toolDecision = RouteDecision.builder()
+                        .mode(RagMode.TOOL_CALLING)
+                        .scopeFiles(decision.getScopeFiles())
+                        .scopeSource(decision.getScopeSource())
+                        .structuredTables(tables)
+                        .reason(detail + "；" + decision.getReason())
+                        .fallbackNote(decision.getFallbackNote())
+                        .build();
+                return toolCallingAnswer(question, toolDecision, conversationId,
+                        "向量检索未召回相关分片，请重新选择工具：需要精确数据时调用 queryStructuredData，"
+                                + "文档内容时调用 searchKnowledgeBase。");
+            }
+        }
 
         RagMeta meta = RagMeta.builder()
                 .mode(decision.getMode().getCode())
@@ -292,16 +340,19 @@ public class RagOrchestrator {
         StructuredQueryResult result = structuredQueryService.execute(question, tables);
         if (result == null || !result.isSuccess()) {
             String error = result == null ? "未知错误" : result.getError();
-            log.warn("结构化查询失败，降级为向量检索: {}", error);
-            RagMode fallbackMode = decision.getScopeFiles().isEmpty() ? RagMode.VECTOR : RagMode.SCOPED_VECTOR;
+            log.warn("结构化查询失败，切换 Tool Calling 兜底: {}", error);
             RouteDecision fallback = RouteDecision.builder()
-                    .mode(fallbackMode)
+                    .mode(RagMode.TOOL_CALLING)
                     .scopeFiles(decision.getScopeFiles())
                     .scopeSource(decision.getScopeSource())
-                    .reason("识别为统计/查询类问题，但结构化查询未能完成，已降级为向量检索；" + decision.getReason())
-                    .fallbackNote("结构化查询未成功（" + safe(error) + "），已自动降级为向量检索，结果可能不如 SQL 精确。")
+                    .structuredTables(tables)
+                    .reason("识别为统计/查询类问题，但规则化 SQL 未能完成，切换为 Tool Calling 兜底路由，由大模型重新选择工具；"
+                            + decision.getReason())
+                    .fallbackNote("结构化 SQL 未成功（" + safe(error) + "），已切换为 Tool Calling 兜底。")
                     .build();
-            return vectorAnswer(question, fallback, conversationId);
+            return toolCallingAnswer(question, fallback, conversationId,
+                    "此前规则化的 Text-to-SQL 执行失败，错误：" + safe(error)
+                            + "。请根据问题重新选择工具：可改写问题后再次调用 queryStructuredData，或改用 searchKnowledgeBase 检索文档。");
         }
 
         RagMeta meta = RagMeta.builder()
@@ -371,7 +422,7 @@ public class RagOrchestrator {
         List<Document> selected = truncated ? selectChunksRoundRobin(dedup, MAX_MAP_CHUNKS) : dedup;
         if (selected.size() <= 1) {
             // 只有单个分片无需分批，直接走向量问答
-            return vectorAnswer(question, decision, conversationId);
+            return vectorAnswer(question, decision, conversationId, false);
         }
         List<List<Document>> batches = buildBatches(selected);
         List<String> sources = collectSources(selected);
@@ -565,6 +616,118 @@ public class RagOrchestrator {
             log.warn("Map 批次 {} 调用模型失败: {}", batchNo, e.getMessage());
             return "";
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // 链路 4：Tool Calling 兜底
+    // ---------------------------------------------------------------------
+
+    /**
+     * 规则路由置信度不足时的兜底链路：由大模型在 {@code queryStructuredData} /
+     * {@code searchKnowledgeBase} 之间自主选择并调用，再基于工具结果流式生成回答。
+     * 工具调用完全未产生结果时，降级回常规向量检索（不再二次兜底，避免循环）。
+     */
+    private Flux<ServerSentEvent<String>> toolCallingAnswer(String question, RouteDecision decision,
+                                                            String conversationId, String hint) {
+        List<StructuredTableMeta> tables = decision.getStructuredTables() != null
+                ? decision.getStructuredTables()
+                : structuredDataService.listTables(decision.getScopeFiles());
+        ToolPlanOutcome outcome;
+        try {
+            outcome = toolCallingService.planAndExecute(question, decision.getScopeFiles(), tables, hint);
+        } catch (Exception e) {
+            log.warn("Tool Calling 兜底执行失败: {}", e.getMessage());
+            outcome = null;
+        }
+        if (outcome == null || !outcome.hasResults()) {
+            String why = outcome != null && outcome.getDirectAnswer() != null && !outcome.getDirectAnswer().isBlank()
+                    ? "大模型未调用工具而直接作答，已降级为向量检索以保留文档引用。"
+                    : "Tool Calling 未能选出可用工具，已降级为向量检索。";
+            RouteDecision vectorDecision = RouteDecision.builder()
+                    .mode(decision.getScopeFiles() == null || decision.getScopeFiles().isEmpty()
+                            ? RagMode.VECTOR : RagMode.SCOPED_VECTOR)
+                    .scopeFiles(decision.getScopeFiles())
+                    .scopeSource(decision.getScopeSource())
+                    .reason("Tool Calling 兜底未取得工具结果，已降级为向量检索；" + decision.getReason())
+                    .fallbackNote(joinNotes(decision.getFallbackNote(), why))
+                    .build();
+            return vectorAnswer(question, vectorDecision, conversationId, false);
+        }
+
+        List<String> tablesUsed = new ArrayList<>();
+        List<String> sources = new ArrayList<>();
+        String sql = null;
+        Integer rowCount = null;
+        Integer retrievedCount = null;
+        for (ToolCallTrace trace : outcome.getTraces()) {
+            if (trace.getSql() != null && !trace.getSql().isBlank()) {
+                sql = trace.getSql();
+            }
+            if (trace.getRowCount() != null) {
+                rowCount = trace.getRowCount();
+            }
+            if (trace.getTables() != null) {
+                for (String t : trace.getTables()) {
+                    if (t != null && !t.isBlank() && !tablesUsed.contains(t)) {
+                        tablesUsed.add(t);
+                    }
+                }
+            }
+            if (trace.getRetrievedCount() != null) {
+                retrievedCount = (retrievedCount == null ? 0 : retrievedCount) + trace.getRetrievedCount();
+            }
+            if (trace.getSources() != null) {
+                for (String s : trace.getSources()) {
+                    if (s != null && !s.isBlank() && !sources.contains(s)) {
+                        sources.add(s);
+                    }
+                }
+            }
+        }
+
+        RagMeta meta = RagMeta.builder()
+                .mode(RagMode.TOOL_CALLING.getCode())
+                .modeLabel(RagMode.TOOL_CALLING.getLabel())
+                .reason(decision.getReason())
+                .scopeSource(decision.getScopeSource())
+                .scopeFiles(emptyToNull(decision.getScopeFiles()))
+                .tools(outcome.getTraces())
+                .sql(sql)
+                .rowCount(rowCount)
+                .tables(tablesUsed.isEmpty() ? null : tablesUsed)
+                .retrievedCount(retrievedCount)
+                .sources(sources.isEmpty() ? null : sources)
+                .fallbackNote(decision.getFallbackNote())
+                .build();
+
+        String toolContext = outcome.getCombinedContext();
+        String system = TOOL_ANSWER_SYSTEM_TEMPLATE.formatted(LocalDate.now(), toolContext);
+        Flux<ServerSentEvent<String>> body = memoryClient.prompt()
+                .system(system)
+                .user(question)
+                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+                .stream()
+                .content()
+                .filter(Objects::nonNull)
+                .map(RagOrchestrator::tokenEvent)
+                .onErrorResume(e -> {
+                    log.error("Tool Calling 回答生成失败", e);
+                    if (toolContext == null || toolContext.isBlank()) {
+                        return Flux.just(tokenEvent("\n\n（生成回答时出现异常，请稍后重试）"));
+                    }
+                    return Flux.just(tokenEvent("模型生成回答失败，以下为工具查询结果：\n\n" + truncate(toolContext, 1800)));
+                });
+        return Flux.concat(Flux.just(metaEvent(meta)), body);
+    }
+
+    private static String joinNotes(String first, String second) {
+        if (first == null || first.isBlank()) {
+            return second;
+        }
+        if (second == null || second.isBlank()) {
+            return first;
+        }
+        return first + " " + second;
     }
 
     // ---------------------------------------------------------------------

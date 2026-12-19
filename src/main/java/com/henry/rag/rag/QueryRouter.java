@@ -25,6 +25,7 @@ import java.util.regex.Pattern;
  *       自动定位相关文档（≥3 个连续字符命中）；</li>
  *   <li>结构化查询意图 + 范围内存在已登记结构化表 → Text-to-SQL；</li>
  *   <li>总结 / 罗列 / 归纳类意图 → Map-Reduce 全量分批提炼；</li>
+ *   <li>规则未命中但疑似需要精确查询结构化数据 → Tool Calling 兜底：由大模型自主选择工具；</li>
  *   <li>其余 → 向量检索（Top-K）；范围非空则带 Milvus 元数据过滤。</li>
  * </ol>
  */
@@ -119,21 +120,19 @@ public class QueryRouter {
         String scopeNote = scopeNote(scopeSource, scopeFiles);
 
         // 3. 结构化查询（Text-to-SQL）
-        if (isStructuredIntent(q)) {
-            List<StructuredTableMeta> tables = structuredDataService.listTables(scopeFiles);
-            if (!tables.isEmpty()) {
-                String tableNames = tables.stream().map(StructuredTableMeta::getDisplayName).distinct()
-                        .reduce((a, b) -> a + "、" + b).orElse("结构化表");
-                String reason = "命中计数/统计/查询类意图，将在结构化表「" + tableNames + "」上执行只读 SQL 精确计算；"
-                        + scopeNote;
-                return RouteDecision.builder()
-                        .mode(RagMode.STRUCTURED_SQL)
-                        .scopeFiles(scopeFiles)
-                        .scopeSource(scopeSource)
-                        .structuredTables(tables)
-                        .reason(reason)
-                        .build();
-            }
+        List<StructuredTableMeta> scopeTables = structuredDataService.listTables(scopeFiles);
+        if (isStructuredIntent(q) && !scopeTables.isEmpty()) {
+            String tableNames = scopeTables.stream().map(StructuredTableMeta::getDisplayName).distinct()
+                    .reduce((a, b) -> a + "、" + b).orElse("结构化表");
+            String reason = "命中计数/统计/查询类意图，将在结构化表「" + tableNames + "」上执行只读 SQL 精确计算；"
+                    + scopeNote;
+            return RouteDecision.builder()
+                    .mode(RagMode.STRUCTURED_SQL)
+                    .scopeFiles(scopeFiles)
+                    .scopeSource(scopeSource)
+                    .structuredTables(scopeTables)
+                    .reason(reason)
+                    .build();
         }
 
         // 4. Map-Reduce 全文总结
@@ -148,7 +147,24 @@ public class QueryRouter {
                     .build();
         }
 
-        // 5. 常规向量检索
+        // 5. Tool Calling 兜底：正则未直接命中，但问题疑似需要精确查询结构化数据
+        //    （如提到名单里的人名/班级等实体，或口语化的「查一下…是谁」），由大模型自主选择工具
+        if (!scopeTables.isEmpty()) {
+            String hint = ToolFallbackDetector.matchStructuredHint(q, scopeTables);
+            if (hint != null) {
+                String reason = "规则关键词未直接命中，但问题疑似需要精确查询结构化数据（命中：" + hint
+                        + "），交由大模型通过 Tool Calling 自主选择查询工具兜底；" + scopeNote;
+                return RouteDecision.builder()
+                        .mode(RagMode.TOOL_CALLING)
+                        .scopeFiles(scopeFiles)
+                        .scopeSource(scopeSource)
+                        .structuredTables(scopeTables)
+                        .reason(reason)
+                        .build();
+            }
+        }
+
+        // 6. 常规向量检索
         RagMode mode = scopeFiles.isEmpty() ? RagMode.VECTOR : RagMode.SCOPED_VECTOR;
         String where = scopeFiles.isEmpty() ? "全部知识库" : "「" + String.join("、", scopeFiles) + "」";
         String reason = "常规事实问答，在" + where + "内按语义相似度检索 Top-K 分片；" + scopeNote;
@@ -251,7 +267,7 @@ public class QueryRouter {
         return max;
     }
 
-    private static String normalizeForMatch(String text) {
+    static String normalizeForMatch(String text) {
         return text.replaceAll("[\\s\\p{Punct}，。？！、；：“”‘’（）【】《》]", "");
     }
 

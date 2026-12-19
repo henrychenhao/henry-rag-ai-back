@@ -11,7 +11,9 @@ public enum RagMode {
     /** 结构化查询：Text-to-SQL 精确统计/筛选 */
     STRUCTURED_SQL("structured_sql", "结构化查询"),
     /** Map-Reduce：全量分片分批提炼后汇总 */
-    MAP_REDUCE("map_reduce", "分批总结");
+    MAP_REDUCE("map_reduce", "分批总结"),
+    /** Tool Calling 兜底：规则路由置信度不足时，由大模型自主选择工具（结构化查询 / 知识库检索） */
+    TOOL_CALLING("tool_calling", "工具调用兜底");
 
     private final String code;
     private final String label;
