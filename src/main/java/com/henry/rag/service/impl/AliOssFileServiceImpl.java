@@ -11,8 +11,11 @@ import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.pojo.dto.QueryFileDTO;
 import com.henry.rag.service.AliOssFileService;
 import com.henry.rag.mapper.AliOssFileMapper;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.utils.AliOssUtil;
+import com.henry.rag.utils.DocVersioning;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -25,6 +28,7 @@ import java.util.List;
 * @description 针对表【ali_oss_file】的数据库操作Service实现
 * @createDate 2025-02-08 20:51:33
 */
+@Slf4j
 @Service
 public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssFile>
     implements AliOssFileService{
@@ -40,6 +44,43 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
 
     @Autowired
     private StructuredDataService structuredDataService;
+
+    @Override
+    public AliOssFile findActiveByDocKey(String docKey) {
+        if (docKey == null || docKey.isBlank()) {
+            return null;
+        }
+        try {
+            AliOssFile current = aliOssFileMapper.selectOne(new LambdaQueryWrapper<AliOssFile>()
+                    .eq(AliOssFile::getDocKey, docKey)
+                    .eq(AliOssFile::getDocStatus, DocVersioning.STATUS_ACTIVE)
+                    .orderByDesc(AliOssFile::getVersion)
+                    .last("LIMIT 1"));
+            if (current != null) {
+                return current;
+            }
+            // 兼容升级前的历史数据：doc_key 为空时按规范化文件名匹配，并把 doc_key / version 回填
+            List<AliOssFile> legacy = aliOssFileMapper.selectList(new LambdaQueryWrapper<AliOssFile>()
+                    .isNull(AliOssFile::getDocKey)
+                    .eq(AliOssFile::getDocStatus, DocVersioning.STATUS_ACTIVE));
+            if (legacy != null) {
+                for (AliOssFile file : legacy) {
+                    if (docKey.equals(DocVersioning.docKey(file.getFileName()))) {
+                        if (file.getVersion() == null) {
+                            file.setVersion(1);
+                        }
+                        file.setDocKey(docKey);
+                        file.setUpdateTime(new java.util.Date());
+                        aliOssFileMapper.updateById(file);
+                        return file;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("查询资料生效版本失败（docKey={}）: {}", docKey, e.getMessage());
+        }
+        return null;
+    }
 
 
     /**

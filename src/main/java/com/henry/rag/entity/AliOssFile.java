@@ -32,6 +32,51 @@ public class AliOssFile {
     private String fileName;
 
     /**
+     * 逻辑文档标识（规范化文件名；同一 doc_key 视为同一份资料的不同版本）
+     */
+    private String docKey;
+
+    /**
+     * 同一 doc_key 下的版本号，从 1 递增
+     */
+    private Integer version;
+
+    /**
+     * 状态：ACTIVE 生效 / SUPERSEDED 被新版本替代 / EXPIRED 过期 / ARCHIVED 归档
+     */
+    private String docStatus;
+
+    /**
+     * 上一版本文件 ID
+     */
+    private Integer prevVersionId;
+
+    /**
+     * 原始文件内容 SHA-256，用于识别内容是否变化
+     */
+    private String contentHash;
+
+    /**
+     * 生效时间
+     */
+    private Date effectiveFrom;
+
+    /**
+     * 失效时间（为空表示长期有效）
+     */
+    private Date effectiveTo;
+
+    /**
+     * 复核周期（天）
+     */
+    private Integer reviewCycleDays;
+
+    /**
+     * 资料负责人
+     */
+    private String owner;
+
+    /**
      * 链接地址
      */
     private String url;

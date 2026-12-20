@@ -7,6 +7,15 @@
     <resultMap id="BaseResultMap" type="com.henry.rag.entity.AliOssFile">
             <id property="id" column="id" />
             <result property="fileName" column="file_name" />
+            <result property="docKey" column="doc_key" />
+            <result property="version" column="version" />
+            <result property="docStatus" column="doc_status" />
+            <result property="prevVersionId" column="prev_version_id" />
+            <result property="contentHash" column="content_hash" />
+            <result property="effectiveFrom" column="effective_from" />
+            <result property="effectiveTo" column="effective_to" />
+            <result property="reviewCycleDays" column="review_cycle_days" />
+            <result property="owner" column="owner" />
             <result property="url" column="url" />
             <result property="vectorId" column="vector_id" />
             <result property="chunkStrategy" column="chunk_strategy" />
@@ -16,7 +25,7 @@
     </resultMap>
 
     <sql id="Base_Column_List">
-        id,file_name,url,vector_id,chunk_strategy,chunk_count,create_time,update_time
+        id,file_name,doc_key,version,doc_status,prev_version_id,content_hash,effective_from,effective_to,review_cycle_days,owner,url,vector_id,chunk_strategy,chunk_count,create_time,update_time
     </sql>
     <select id="findByFileNameContaining" resultType="com.henry.rag.entity.AliOssFile">
         SELECT * FROM ali_oss_file

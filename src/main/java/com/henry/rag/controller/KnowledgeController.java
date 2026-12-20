@@ -26,6 +26,7 @@ import com.henry.rag.service.AliOssFileService;
 import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.structured.StructuredTableMeta;
 import com.henry.rag.utils.AliOssUtil;
+import com.henry.rag.utils.DocVersioning;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.extern.slf4j.Slf4j;
@@ -33,6 +34,7 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.reader.tika.TikaDocumentReader;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.io.ByteArrayResource;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -83,7 +85,7 @@ public class KnowledgeController {
      * @param chunkOptions 分片参数（表单字段自动绑定，可缺省）
      * @return 上传结果
      */
-    @Operation(summary = "upload", description = "上传附件并按所选分片策略向量化入库")
+    @Operation(summary = "upload", description = "上传附件并按所选分片策略向量化入库；同名资料再次上传会生成新版本并下线旧版本")
     @PostMapping(value = "file/upload", headers = "content-type=multipart/form-data")
     public BaseResponse upload(@RequestParam("file") List<MultipartFile> files,
                                @ModelAttribute ChunkingOptions chunkOptions) {
@@ -91,8 +93,7 @@ public class KnowledgeController {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请上传文件");
         }
         ChunkingOptions baseOptions = chunkOptions == null ? new ChunkingOptions() : chunkOptions;
-        boolean auto = baseOptions.isAuto();
-        if (!auto) {
+        if (!baseOptions.isAuto()) {
             try {
                 baseOptions.validate();
             } catch (IllegalArgumentException e) {
@@ -100,82 +101,15 @@ public class KnowledgeController {
             }
         }
 
-        // 上传文件
+        List<String> results = new ArrayList<>();
         for (MultipartFile file : files) {
-            // 上传OSS
+            if (file == null || file.isEmpty()) {
+                return ResultUtils.error(ErrorCode.PARAMS_ERROR, "上传文件为空");
+            }
             try {
-                if (file.isEmpty()) {
-                    return ResultUtils.error(ErrorCode.PARAMS_ERROR, "上传文件为空");
-                }
-                // 原文件名
-                String originalFilename = file.getOriginalFilename();
-                // 文件后缀
-                String extension = originalFilename == null ? "" : originalFilename.substring(originalFilename.lastIndexOf("."));
-                // 随机文件名（OSS)
-                String objectName = UUID.randomUUID() + extension;
-                String url = aliOssUtil.upload(file.getBytes(), objectName);
-
-                // 向量化
-                // 1. 读取文件 txt pdf docx doc（Tika 解析）
-                TikaDocumentReader reader = new TikaDocumentReader(file.getResource());
-                List<Document> documents = reader.read();
-
-                // 2. strategy=AUTO 时按文档内容智能推荐最优策略与参数
-                ChunkingOptions options = baseOptions;
-                if (auto) {
-                    ChunkRecommendationVO recommendation = chunkRecommender.recommend(documents);
-                    if (recommendation == null) {
-                        return ResultUtils.error(ErrorCode.PARAMS_ERROR, "文件未解析到有效文本：" + originalFilename);
-                    }
-                    options = new ChunkingOptions();
-                    options.setStrategy(recommendation.getStrategy());
-                    options.setChunkSize(recommendation.getChunkSize());
-                    options.setChunkOverlap(recommendation.getChunkOverlap());
-                }
-
-                // 3. 按所选策略切分（内部已包含花名册班级标题感知改写）
-                List<Document> splitDocuments = chunkingService.split(documents, options);
-                if (splitDocuments.isEmpty()) {
-                    return ResultUtils.error(ErrorCode.PARAMS_ERROR, "文件未解析到有效文本：" + originalFilename);
-                }
-
-                // 4. 先落库拿到文件 ID，便于向量 metadata 携带 fileName / fileId 以支持动态知识库隔离
-                long currMillis = System.currentTimeMillis();
-                AliOssFile fileRecord = AliOssFile.builder()
-                        .fileName(originalFilename)
-                        .url(url)
-                        .chunkStrategy(options.strategyEnum().name())
-                        .chunkCount(splitDocuments.size())
-                        .createTime(new Date(currMillis))
-                        .updateTime(new Date(currMillis))
-                        .build();
-                aliOssFileService.save(fileRecord);
-                String fileId = String.valueOf(fileRecord.getId());
-
-                List<Document> enriched = new ArrayList<>(splitDocuments.size());
-                for (Document doc : splitDocuments) {
-                    Map<String, Object> metadata = doc.getMetadata() == null
-                            ? new HashMap<>() : new HashMap<>(doc.getMetadata());
-                    metadata.put("fileName", originalFilename);
-                    metadata.put("fileId", fileId);
-                    enriched.add(new Document(doc.getId(), doc.getText(), metadata));
-                }
-
-                // 5. 向量化并保存向量 自动调用向量模型向量化方法
-                vectorStore.add(enriched);
-
-                // 6. 回写向量 ID 列表（删除文件时按此清理向量）
-                fileRecord.setVectorId(JSON.toJSONString(enriched.stream().map(Document::getId).collect(Collectors.toList())));
-                fileRecord.setUpdateTime(new Date());
-                aliOssFileService.updateById(fileRecord);
-
-                // 7. 尝试抽取结构化表（花名册 / CSV），失败不影响上传与向量检索
-                String rawText = documents.stream()
-                        .map(Document::getText)
-                        .filter(t -> t != null && !t.isBlank())
-                        .collect(Collectors.joining("\n"));
-                structuredDataService.extractAndStore(Long.valueOf(fileRecord.getId()), originalFilename, rawText);
-
+                results.add(ingestFile(file, baseOptions));
+            } catch (IllegalArgumentException e) {
+                return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
             } catch (IOException e) {
                 log.error("上传文件失败", e);
                 return ResultUtils.error(ErrorCode.SYSTEM_ERROR, "上传文件失败");
@@ -184,7 +118,200 @@ public class KnowledgeController {
                 return ResultUtils.error(ErrorCode.SYSTEM_ERROR, "向量化失败：" + e.getMessage());
             }
         }
-        return ResultUtils.success("文件上传成功");
+        return ResultUtils.success(results.size() == 1 ? results.get(0) : String.join("；", results));
+    }
+
+    /**
+     * 单个文件入库（含同 doc_key 版本替换）。
+     *
+     * <p>顺序为「先写新、再切旧」：解析/切分失败不影响旧版本；新版本 OSS、向量、结构化表全部就绪后，
+     * 才把旧版本置为 SUPERSEDED 并清理旧向量与旧结构化表，旧版本 OSS 文件保留供历史引用追溯。</p>
+     */
+    private String ingestFile(MultipartFile file, ChunkingOptions baseOptions) throws IOException {
+        String originalFilename = file.getOriginalFilename();
+        if (originalFilename == null || originalFilename.isBlank()) {
+            throw new IllegalArgumentException("文件名不能为空");
+        }
+        String extension = originalFilename.contains(".")
+                ? originalFilename.substring(originalFilename.lastIndexOf(".")) : "";
+        byte[] fileBytes = file.getBytes();
+        String contentHash = DocVersioning.sha256(fileBytes);
+        String docKey = DocVersioning.docKey(originalFilename);
+        if (docKey == null) {
+            throw new IllegalArgumentException("文件名不能为空");
+        }
+
+        // 同一逻辑文档当前的生效版本；升级前的历史数据按规范化文件名匹配
+        AliOssFile active = aliOssFileService.findActiveByDocKey(docKey);
+        int activeVersion = active == null || active.getVersion() == null ? 0 : active.getVersion();
+        if (active != null && contentHash != null && contentHash.equalsIgnoreCase(active.getContentHash())) {
+            return "文件内容未变化，已跳过「" + originalFilename + "」（当前 v" + activeVersion + "）";
+        }
+
+        // 1. 读取文件 txt pdf docx doc（Tika 解析），source 元数据保持为原文件名
+        List<Document> documents;
+        try {
+            documents = new TikaDocumentReader(new NamedByteArrayResource(fileBytes, originalFilename)).read();
+        } catch (Exception e) {
+            log.warn("文档解析失败: {}", originalFilename, e);
+            throw new IllegalArgumentException("文档解析失败：" + originalFilename);
+        }
+
+        // 2. strategy=AUTO 时按文档内容智能推荐最优策略与参数
+        ChunkingOptions options = baseOptions;
+        if (baseOptions.isAuto()) {
+            ChunkRecommendationVO recommendation = chunkRecommender.recommend(documents);
+            if (recommendation == null) {
+                throw new IllegalArgumentException("文件未解析到有效文本：" + originalFilename);
+            }
+            options = new ChunkingOptions();
+            options.setStrategy(recommendation.getStrategy());
+            options.setChunkSize(recommendation.getChunkSize());
+            options.setChunkOverlap(recommendation.getChunkOverlap());
+        }
+
+        // 3. 按所选策略切分（内部已包含花名册班级标题感知改写）
+        List<Document> splitDocuments = chunkingService.split(documents, options);
+        if (splitDocuments.isEmpty()) {
+            throw new IllegalArgumentException("文件未解析到有效文本：" + originalFilename);
+        }
+
+        // 4. 上传 OSS：新版本使用新对象，旧版本 OSS 对象保留
+        String objectName = UUID.randomUUID() + extension;
+        String url = aliOssUtil.upload(fileBytes, objectName);
+
+        int version = activeVersion + 1;
+        long now = System.currentTimeMillis();
+        AliOssFile fileRecord = AliOssFile.builder()
+                .fileName(originalFilename)
+                .docKey(docKey)
+                .version(version)
+                .docStatus(DocVersioning.STATUS_ACTIVE)
+                .prevVersionId(active == null ? null : active.getId())
+                .contentHash(contentHash)
+                .effectiveFrom(new Date(now))
+                .url(url)
+                .chunkStrategy(options.strategyEnum().name())
+                .chunkCount(splitDocuments.size())
+                .createTime(new Date(now))
+                .updateTime(new Date(now))
+                .build();
+
+        List<Document> enriched = new ArrayList<>(splitDocuments.size());
+        try {
+            // 5. 先落库拿到新版本文件 ID，向量 metadata 携带 fileId / docKey / version 以支持范围隔离与后续过期过滤
+            aliOssFileService.save(fileRecord);
+            String fileId = String.valueOf(fileRecord.getId());
+            for (Document doc : splitDocuments) {
+                Map<String, Object> metadata = doc.getMetadata() == null
+                        ? new HashMap<>() : new HashMap<>(doc.getMetadata());
+                metadata.put("fileName", originalFilename);
+                metadata.put("fileId", fileId);
+                metadata.put("docKey", docKey);
+                metadata.put("version", version);
+                metadata.put("docStatus", DocVersioning.STATUS_ACTIVE);
+                enriched.add(new Document(doc.getId(), doc.getText(), metadata));
+            }
+
+            // 6. 新版本向量化并保存（此时旧版本仍在服务）
+            vectorStore.add(enriched);
+            fileRecord.setVectorId(JSON.toJSONString(enriched.stream().map(Document::getId).collect(Collectors.toList())));
+            fileRecord.setUpdateTime(new Date());
+            aliOssFileService.updateById(fileRecord);
+
+            // 7. 抽取结构化表（新版本生成 kb_data_{newFileId}，旧表在切换时清理）
+            String rawText = documents.stream()
+                    .map(Document::getText)
+                    .filter(t -> t != null && !t.isBlank())
+                    .collect(Collectors.joining("\n"));
+            structuredDataService.extractAndStore(Long.valueOf(fileRecord.getId()), originalFilename, rawText);
+        } catch (RuntimeException e) {
+            cleanupFailedIngest(fileRecord, enriched, url);
+            throw e;
+        }
+
+        // 8. 新版本就绪后切换：旧版本下线（SUPERSEDED），清理旧向量与旧结构化表
+        if (active != null) {
+            supersedeOldVersion(active);
+            return "文件上传成功：「" + originalFilename + "」已更新为 v" + version + "，旧版本 v" + activeVersion + " 已下线";
+        }
+        return "文件上传成功";
+    }
+
+    /**
+     * 新版本入库中途失败时清理本次产生的残留（向量、结构化表、记录、OSS），旧版本不受影响。
+     */
+    private void cleanupFailedIngest(AliOssFile fileRecord, List<Document> enriched, String url) {
+        if (!enriched.isEmpty()) {
+            try {
+                vectorStore.delete(enriched.stream().map(Document::getId).collect(Collectors.toList()));
+            } catch (Exception e) {
+                log.warn("清理失败版本向量失败（fileId={}）: {}", fileRecord.getId(), e.getMessage());
+            }
+        }
+        if (fileRecord.getId() != null) {
+            try {
+                structuredDataService.deleteByFileId(Long.valueOf(fileRecord.getId()));
+            } catch (Exception e) {
+                log.warn("清理失败版本结构化表失败（fileId={}）: {}", fileRecord.getId(), e.getMessage());
+            }
+            try {
+                aliOssFileService.removeById(fileRecord.getId());
+            } catch (Exception e) {
+                log.warn("清理失败版本记录失败（fileId={}）: {}", fileRecord.getId(), e.getMessage());
+            }
+        }
+        if (url != null) {
+            try {
+                aliOssUtil.deleteOss(url);
+            } catch (Exception e) {
+                log.warn("清理失败版本 OSS 文件失败（{}）: {}", url, e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * 旧版本下线：先改状态为 SUPERSEDED，再删除旧向量与旧结构化表；旧版本 OSS 与数据库记录保留，历史引用仍可打开。
+     */
+    private void supersedeOldVersion(AliOssFile previous) {
+        try {
+            previous.setDocStatus(DocVersioning.STATUS_SUPERSEDED);
+            previous.setUpdateTime(new Date());
+            aliOssFileService.updateById(previous);
+        } catch (Exception e) {
+            log.error("旧版本 {} 状态更新为 SUPERSEDED 失败", previous.getId(), e);
+        }
+        try {
+            List<String> oldVectorIds = previous.getVectorId() == null || previous.getVectorId().isBlank()
+                    ? List.of() : JSON.parseArray(previous.getVectorId(), String.class);
+            if (oldVectorIds != null && !oldVectorIds.isEmpty()) {
+                vectorStore.delete(oldVectorIds);
+            }
+        } catch (Exception e) {
+            log.error("清理旧版本 {} 向量失败（旧分片可能仍可被召回）: {}", previous.getId(), e.getMessage());
+        }
+        try {
+            structuredDataService.deleteByFileId(Long.valueOf(previous.getId()));
+        } catch (Exception e) {
+            log.warn("清理旧版本 {} 结构化表失败: {}", previous.getId(), e.getMessage());
+        }
+    }
+
+    /**
+     * 保留原文件名的字节资源：TikaDocumentReader 会把 resource.getFilename() 写入向量 metadata.source。
+     */
+    private static final class NamedByteArrayResource extends ByteArrayResource {
+        private final String filename;
+
+        private NamedByteArrayResource(byte[] byteArray, String filename) {
+            super(byteArray);
+            this.filename = filename;
+        }
+
+        @Override
+        public String getFilename() {
+            return filename;
+        }
     }
 
     /**

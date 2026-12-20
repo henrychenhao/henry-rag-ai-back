@@ -47,13 +47,24 @@ DROP TABLE IF EXISTS `ali_oss_file`;
 CREATE TABLE `ali_oss_file` (
                                 `id` BIGINT NOT NULL AUTO_INCREMENT,
                                 `file_name` VARCHAR(255) COMMENT '文件名',
+                                `doc_key` VARCHAR(512) NULL COMMENT '逻辑文档标识（规范化文件名）',
+                                `version` INT NOT NULL DEFAULT 1 COMMENT '同一 doc_key 下的版本号，从 1 递增',
+                                `doc_status` VARCHAR(16) NOT NULL DEFAULT 'ACTIVE' COMMENT '状态：ACTIVE 生效 / SUPERSEDED 被新版替代 / EXPIRED 过期 / ARCHIVED 归档',
+                                `prev_version_id` BIGINT NULL COMMENT '上一版本文件 ID',
+                                `content_hash` VARCHAR(64) NULL COMMENT '原始文件内容 SHA-256',
+                                `effective_from` DATETIME NULL COMMENT '生效时间',
+                                `effective_to` DATETIME NULL COMMENT '失效时间（为空表示长期有效）',
+                                `review_cycle_days` INT NULL COMMENT '复核周期（天）',
+                                `owner` VARCHAR(64) NULL COMMENT '资料负责人',
                                 `url` VARCHAR(500) COMMENT '链接地址',
                                 `vector_id` TEXT COMMENT '该文件分割出的多段向量文本ID',
                                 `chunk_strategy` VARCHAR(32) NULL COMMENT '分片策略（枚举名）',
                                 `chunk_count` INT NULL COMMENT '分片数量',
                                 `create_time` TIMESTAMP NULL DEFAULT NULL COMMENT '创建时间',
                                 `update_time` TIMESTAMP NULL DEFAULT NULL COMMENT '更新时间',
-                                PRIMARY KEY (`id`)
+                                PRIMARY KEY (`id`),
+                                KEY `idx_doc_key_status` (`doc_key`, `doc_status`),
+                                KEY `idx_status_effective` (`doc_status`, `effective_to`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='阿里云OSS文件表';
 
 
