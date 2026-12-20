@@ -13,6 +13,7 @@ import com.henry.rag.service.AliOssFileService;
 import com.henry.rag.service.KbLifecycleService;
 import com.henry.rag.mapper.AliOssFileMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.henry.rag.rag.HybridRetriever;
 import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.utils.AliOssUtil;
 import com.henry.rag.utils.DocLifecyclePolicy;
@@ -53,6 +54,9 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
 
     @Autowired
     private KbLifecycleService kbLifecycleService;
+
+    @Autowired
+    private HybridRetriever hybridRetriever;
 
     @Override
     public AliOssFile findLatestByDocKey(String docKey) {
@@ -232,6 +236,7 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
                         ? List.of() : JSON.parseArray(file.getVectorId(), String.class);
                 if (vectorIds != null && !vectorIds.isEmpty()) {
                     vectorStore.delete(vectorIds);
+                    hybridRetriever.invalidate();
                 }
             } catch (Exception e) {
                 log.warn("彻底删除资料 {} 向量失败（可能残留分片）: {}", file.getId(), e.getMessage());

@@ -5,6 +5,7 @@ import com.henry.rag.chunking.ChunkingOptions;
 import com.henry.rag.chunking.ChunkingService;
 import com.henry.rag.common.BaseResponse;
 import com.henry.rag.entity.AliOssFile;
+import com.henry.rag.rag.HybridRetriever;
 import com.henry.rag.service.AliOssFileService;
 import com.henry.rag.service.KbLifecycleService;
 import com.henry.rag.structured.StructuredDataService;
@@ -61,6 +62,8 @@ class KnowledgeControllerVersionTest {
     private StructuredDataService structuredDataService;
     @Mock
     private KbLifecycleService kbLifecycleService;
+    @Mock
+    private HybridRetriever hybridRetriever;
 
     @InjectMocks
     private KnowledgeController controller;

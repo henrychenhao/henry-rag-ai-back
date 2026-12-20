@@ -136,6 +136,7 @@ public class RagOrchestrator {
     private final AliOssFileMapper aliOssFileMapper;
     private final DocLifecycleGuard docLifecycleGuard;
     private final DocumentReranker documentReranker;
+    private final HybridRetriever hybridRetriever;
     private final GroundednessValidator groundednessValidator;
     private final ExecutorService mapExecutor;
 
@@ -143,7 +144,8 @@ public class RagOrchestrator {
                            QueryRouter queryRouter, StructuredQueryService structuredQueryService,
                            StructuredDataService structuredDataService, ToolCallingService toolCallingService,
                            AliOssFileMapper aliOssFileMapper, DocLifecycleGuard docLifecycleGuard,
-                           DocumentReranker documentReranker, GroundednessValidator groundednessValidator) {
+                           DocumentReranker documentReranker, HybridRetriever hybridRetriever,
+                           GroundednessValidator groundednessValidator) {
         this.memoryClient = ChatClient.builder(chatModel)
                 .defaultAdvisors(
                         PromptChatMemoryAdvisor.builder(chatMemory).build(),
@@ -158,6 +160,7 @@ public class RagOrchestrator {
         this.aliOssFileMapper = aliOssFileMapper;
         this.docLifecycleGuard = docLifecycleGuard;
         this.documentReranker = documentReranker;
+        this.hybridRetriever = hybridRetriever;
         this.groundednessValidator = groundednessValidator;
         this.mapExecutor = Executors.newFixedThreadPool(MAP_CONCURRENCY, r -> {
             Thread t = new Thread(r, "rag-map-worker");
@@ -313,9 +316,10 @@ public class RagOrchestrator {
             docs = docLifecycleGuard.keepActive(searchVector(question, filter, VECTOR_TOP_K, 0.0));
         }
         // 过滤低相关长尾分片：避免无关文档（如问考勤却召回分班表）混入上下文与来源列表；
-        // 再用精排模型按问题相关性重排并丢弃低分片段
+        // 再补充 BM25 关键词召回并按 RRF 融合，最后用精排模型按问题相关性重排并丢弃低分片段
         List<Document> filtered = RelevanceFilter.filter(docs == null ? List.of() : docs);
-        return documentReranker.rerank(question, filtered);
+        List<Document> candidates = hybridRetriever.merge(question, scopeFiles, filtered);
+        return documentReranker.rerank(question, candidates);
     }
 
     private List<Document> searchVector(String query, String filter, int topK, double threshold) {

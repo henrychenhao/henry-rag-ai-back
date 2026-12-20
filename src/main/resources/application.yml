@@ -94,6 +94,18 @@ kb:
       # 精排接口超时（毫秒），超时即降级不影响回答
       timeout-ms: 4000
       base-url: https://dashscope.aliyuncs.com
+    # 混合检索：向量召回 + BM25 关键词召回，按 RRF 融合后再精排；
+    # 关键词召回用于补齐条款号、金额、型号、人名等字面精确词的漏召回
+    hybrid:
+      enabled: true
+      # 关键词召回保留的分片数
+      keyword-top-k: 8
+      # 查询词项命中比例下限（命中词项数 / 查询词项总数），低于该值视为与知识库无关
+      min-coverage: 0.5
+      # RRF 融合常数
+      rrf-k: 60
+      # 关键词索引缓存刷新间隔（毫秒），入库/替换/删除时会主动失效
+      refresh-ms: 60000
   guard:
     # 生成后回答校验（不改变流式输出，只在回答结束后追加校验结论）
     grounding:
@@ -102,6 +114,13 @@ kb:
       llm-enabled: true
       # 语义核查超时（毫秒），超时则只返回规则校验结果，不阻塞回答收尾
       timeout-ms: 12000
+  eval:
+    # 单条评估用例的执行超时（秒）
+    case-timeout-seconds: 120
+    # 评估集为空时自动写入与当前知识库匹配的初始用例
+    seed-on-empty: true
+    # 记录线上问答日志（kb_qa_log），用于统计无引用率 / 校验告警率 / 拒答率 / 点赞率
+    online-logging-enabled: true
 
 logging:
   level:
