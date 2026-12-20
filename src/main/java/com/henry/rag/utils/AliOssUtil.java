@@ -5,6 +5,7 @@ import com.aliyun.oss.OSS;
 import com.aliyun.oss.OSSClientBuilder;
 import com.aliyun.oss.OSSException;
 import com.aliyun.oss.model.GetObjectRequest;
+import com.aliyun.oss.model.OSSObject;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.SneakyThrows;
@@ -12,6 +13,8 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.concurrent.TimeUnit;
@@ -104,6 +107,45 @@ public class AliOssUtil {
 
         }
         return true;
+    }
+
+    /**
+     * 读取 OSS 文件原始字节（用于原文预览 / 下载 / 分片定位）。
+     *
+     * @param fileUrl ali_oss_file.url 中保存的完整访问地址
+     * @return 文件字节
+     */
+    public byte[] downloadBytes(String fileUrl) {
+        String objectName = extractObjectName(fileUrl);
+        OSS ossClient = new OSSClientBuilder().build(endpoint, accessKeyId, accessKeySecret);
+        try (OSSObject object = ossClient.getObject(bucketName, objectName);
+             InputStream in = object.getObjectContent()) {
+            return in.readAllBytes();
+        } catch (OSSException | ClientException oe) {
+            log.error("读取 OSS 文件失败: object={}, error={}", objectName, oe.getMessage());
+            throw new IllegalStateException("读取原文件失败：" + oe.getMessage(), oe);
+        } catch (IOException e) {
+            log.error("读取 OSS 文件流失败: object={}", objectName, e);
+            throw new IllegalStateException("读取原文件失败：" + e.getMessage(), e);
+        } finally {
+            ossClient.shutdown();
+        }
+    }
+
+    /**
+     * 从 OSS 访问地址中提取 object 名（桶内相对路径）。
+     */
+    public static String extractObjectName(String fileUrl) {
+        if (fileUrl == null || fileUrl.isBlank()) {
+            return "";
+        }
+        try {
+            String path = new URL(fileUrl).getPath();
+            return path != null && path.startsWith("/") ? path.substring(1) : path;
+        } catch (MalformedURLException e) {
+            int idx = fileUrl.indexOf(".aliyuncs.com/");
+            return idx >= 0 ? fileUrl.substring(idx + ".aliyuncs.com/".length()) : fileUrl;
+        }
     }
 
     /**
