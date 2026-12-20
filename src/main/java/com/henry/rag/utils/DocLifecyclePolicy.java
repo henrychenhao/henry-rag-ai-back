@@ -25,6 +25,8 @@ public final class DocLifecyclePolicy {
     public static final String ACTION_RENEW = "RENEW";
     public static final String ACTION_OFFLINE = "OFFLINE";
     public static final String ACTION_SUPERSEDED = "SUPERSEDED";
+    public static final String ACTION_DELETED = "DELETED";
+    public static final String ACTION_RESTORE = "RESTORE";
 
     private static final long DAY_MS = 24L * 60 * 60 * 1000;
 

@@ -4,6 +4,7 @@ import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.entity.LifecycleNotice;
 import com.henry.rag.mapper.AliOssFileMapper;
 import com.henry.rag.mapper.LifecycleNoticeMapper;
+import com.henry.rag.pojo.dto.FileMetaUpdateRequest;
 import com.henry.rag.pojo.vo.LifecycleScanVO;
 import com.henry.rag.utils.DocLifecyclePolicy;
 import com.henry.rag.utils.DocVersioning;
@@ -41,12 +42,14 @@ class KbLifecycleServiceTest {
     private LifecycleNoticeMapper noticeMapper;
     @Mock
     private JdbcTemplate jdbcTemplate;
+    @Mock
+    private LifecycleNotifier lifecycleNotifier;
 
     private KbLifecycleService service;
 
     @BeforeEach
     void setUp() {
-        service = new KbLifecycleService(aliOssFileMapper, noticeMapper, jdbcTemplate);
+        service = new KbLifecycleService(aliOssFileMapper, noticeMapper, jdbcTemplate, lifecycleNotifier);
     }
 
     @Test
@@ -79,6 +82,8 @@ class KbLifecycleServiceTest {
                 && DocLifecyclePolicy.NOTICE_EXPIRING.equals(n.getNoticeType())
                 && n.getMessage().contains("2 天")));
         assertTrue(notices.stream().noneMatch(n -> Long.valueOf(3L).equals(n.getFileId())));
+        verify(lifecycleNotifier).notifyNotices(org.mockito.ArgumentMatchers.argThat(
+                list -> list != null && list.size() == 2));
     }
 
     @Test
@@ -162,5 +167,102 @@ class KbLifecycleServiceTest {
         verify(noticeMapper).updateById(org.mockito.ArgumentMatchers.argThat(
                 (LifecycleNotice n) -> DocLifecyclePolicy.NOTICE_DONE.equals(n.getStatus())
                         && DocLifecyclePolicy.ACTION_OFFLINE.equals(n.getHandleAction())));
+    }
+
+    @Test
+    void updateMetaEditsOwnerCycleAndDates() {
+        AliOssFile file = AliOssFile.builder().id(21).fileName("制度.doc")
+                .docStatus(DocVersioning.STATUS_ACTIVE).build();
+        when(aliOssFileMapper.selectById(21L)).thenReturn(file);
+
+        FileMetaUpdateRequest request = new FileMetaUpdateRequest();
+        request.setId(21L);
+        request.setOwner(" 李四 ");
+        request.setReviewCycleDays(180);
+        request.setEffectiveFrom("2026-01-01");
+        request.setEffectiveTo("2027-06-30");
+
+        String message = service.updateMeta(request);
+
+        assertEquals("资料信息已更新", message);
+        ArgumentCaptor<AliOssFile> captor = ArgumentCaptor.forClass(AliOssFile.class);
+        verify(aliOssFileMapper).updateById(captor.capture());
+        AliOssFile updated = captor.getValue();
+        assertEquals("李四", updated.getOwner());
+        assertEquals(Integer.valueOf(180), updated.getReviewCycleDays());
+        assertEquals(0, updated.getEffectiveFrom().toInstant().atZone(java.time.ZoneId.systemDefault()).getHour());
+        assertEquals(23, updated.getEffectiveTo().toInstant().atZone(java.time.ZoneId.systemDefault()).getHour());
+    }
+
+    @Test
+    void updateMetaOnExpiredWithFutureDateReactivates() {
+        AliOssFile file = AliOssFile.builder().id(22).fileName("价格表.csv")
+                .docStatus(DocVersioning.STATUS_EXPIRED)
+                .effectiveTo(new Date(System.currentTimeMillis() - DAY)).build();
+        when(aliOssFileMapper.selectById(22L)).thenReturn(file);
+        when(noticeMapper.selectList(any())).thenReturn(List.of());
+
+        FileMetaUpdateRequest request = new FileMetaUpdateRequest();
+        request.setId(22L);
+        request.setEffectiveTo("2099-12-31");
+
+        String message = service.updateMeta(request);
+
+        assertTrue(message.contains("恢复生效"));
+        ArgumentCaptor<AliOssFile> captor = ArgumentCaptor.forClass(AliOssFile.class);
+        verify(aliOssFileMapper).updateById(captor.capture());
+        assertEquals(DocVersioning.STATUS_ACTIVE, captor.getValue().getDocStatus());
+    }
+
+    @Test
+    void updateMetaClearsFieldsWithEmptyValues() {
+        Date from = new Date(System.currentTimeMillis() - 10 * DAY);
+        Date to = new Date(System.currentTimeMillis() + 10 * DAY);
+        AliOssFile file = AliOssFile.builder().id(23).fileName("手册.pdf")
+                .docStatus(DocVersioning.STATUS_ACTIVE).owner("张三").reviewCycleDays(30)
+                .effectiveFrom(from).effectiveTo(to).build();
+        when(aliOssFileMapper.selectById(23L)).thenReturn(file);
+
+        FileMetaUpdateRequest request = new FileMetaUpdateRequest();
+        request.setId(23L);
+        request.setOwner("");
+        request.setReviewCycleDays(0);
+        request.setEffectiveFrom("");
+        request.setEffectiveTo("");
+
+        String message = service.updateMeta(request);
+
+        assertEquals("资料信息已更新", message);
+        ArgumentCaptor<AliOssFile> captor = ArgumentCaptor.forClass(AliOssFile.class);
+        verify(aliOssFileMapper).updateById(captor.capture());
+        AliOssFile updated = captor.getValue();
+        assertEquals(null, updated.getOwner());
+        assertEquals(null, updated.getReviewCycleDays());
+        assertEquals(null, updated.getEffectiveFrom());
+        assertEquals(null, updated.getEffectiveTo());
+    }
+
+    @Test
+    void updateMetaValidatesStatusAndDateRange() {
+        AliOssFile deleted = AliOssFile.builder().id(24).docStatus(DocVersioning.STATUS_DELETED).build();
+        when(aliOssFileMapper.selectById(24L)).thenReturn(deleted);
+        FileMetaUpdateRequest req = new FileMetaUpdateRequest();
+        req.setId(24L);
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.updateMeta(req)).getMessage().contains("不能编辑"));
+
+        AliOssFile active = AliOssFile.builder().id(25).docStatus(DocVersioning.STATUS_ACTIVE).build();
+        when(aliOssFileMapper.selectById(25L)).thenReturn(active);
+        FileMetaUpdateRequest badRange = new FileMetaUpdateRequest();
+        badRange.setId(25L);
+        badRange.setEffectiveFrom("2027-01-01");
+        badRange.setEffectiveTo("2026-01-01");
+        assertEquals("失效时间必须晚于生效时间",
+                assertThrows(IllegalArgumentException.class, () -> service.updateMeta(badRange)).getMessage());
+
+        FileMetaUpdateRequest past = new FileMetaUpdateRequest();
+        past.setId(25L);
+        past.setEffectiveTo("2020-01-01");
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.updateMeta(past)).getMessage().contains("晚于当前时间"));
+        verify(aliOssFileMapper, never()).updateById(any(AliOssFile.class));
     }
 }

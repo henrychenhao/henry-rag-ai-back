@@ -18,6 +18,9 @@ public class LifecycleScanVO {
     /** 本次新产生/更新的临期提醒数 */
     private int remindedCount;
 
+    /** 本次新产生的提醒条数（系统计数的仍为 remindedCount，新提醒会触发推送） */
+    private int newNoticeCount;
+
     /** 扫描时间 */
     private Date scannedAt;
 }

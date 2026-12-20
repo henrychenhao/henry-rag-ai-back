@@ -20,6 +20,8 @@ public final class DocVersioning {
     public static final String STATUS_SUPERSEDED = "SUPERSEDED";
     public static final String STATUS_EXPIRED = "EXPIRED";
     public static final String STATUS_ARCHIVED = "ARCHIVED";
+    /** 已删除（回收站）：不再参与检索与列表默认展示，保留原文件、向量与历史引用，可恢复或彻底删除 */
+    public static final String STATUS_DELETED = "DELETED";
 
     private static final Pattern ZERO_WIDTH = Pattern.compile("[\\u200B-\\u200D\\u2060\\uFEFF]");
     private static final Pattern WHITESPACE_RUN = Pattern.compile("[\\s\\u00A0\\u3000]+");

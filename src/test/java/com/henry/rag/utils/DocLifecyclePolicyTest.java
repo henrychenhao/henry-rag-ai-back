@@ -34,6 +34,7 @@ class DocLifecyclePolicyTest {
         assertFalse(DocLifecyclePolicy.isActive(file(DocVersioning.STATUS_SUPERSEDED, null), now));
         assertFalse(DocLifecyclePolicy.isActive(file(DocVersioning.STATUS_EXPIRED, null), now));
         assertFalse(DocLifecyclePolicy.isActive(file(DocVersioning.STATUS_ARCHIVED, null), now));
+        assertFalse(DocLifecyclePolicy.isActive(file(DocVersioning.STATUS_DELETED, null), now));
         assertFalse(DocLifecyclePolicy.isActive(null, now));
     }
 

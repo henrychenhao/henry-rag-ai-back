@@ -19,19 +19,23 @@ import com.henry.rag.common.ErrorCode;
 import com.henry.rag.common.ResultUtils;
 import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.entity.LifecycleNotice;
+import com.henry.rag.pojo.dto.FileMetaUpdateRequest;
 import com.henry.rag.pojo.dto.LifecycleActionRequest;
 import com.henry.rag.pojo.dto.QueryFileDTO;
 import com.henry.rag.pojo.vo.ChunkItemVO;
 import com.henry.rag.pojo.vo.ChunkPreviewVO;
 import com.henry.rag.pojo.vo.ChunkRecommendationVO;
 import com.henry.rag.pojo.vo.LifecycleScanVO;
+import com.henry.rag.pojo.vo.VersionDiffVO;
 import com.henry.rag.service.AliOssFileService;
 import com.henry.rag.service.KbLifecycleService;
+import com.henry.rag.service.VersionDiffService;
 import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.structured.StructuredTableMeta;
 import com.henry.rag.utils.AliOssUtil;
 import com.henry.rag.utils.DocLifecyclePolicy;
 import com.henry.rag.utils.DocVersioning;
+import com.henry.rag.utils.LifecycleDates;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.extern.slf4j.Slf4j;
@@ -45,10 +49,6 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -86,6 +86,9 @@ public class KnowledgeController {
 
     @Autowired
     private KbLifecycleService kbLifecycleService;
+
+    @Autowired
+    private VersionDiffService versionDiffService;
 
     /**
      * 上传附件接口
@@ -450,10 +453,61 @@ public class KnowledgeController {
         return aliOssFileService.queryPage(request);
     }
 
-    @Operation(summary = "delete", description = "文件删除")
+    @Operation(summary = "delete", description = "文件删除（软删：移入回收站，保留原文件与历史引用，可恢复）")
     @DeleteMapping("/delete")
     public BaseResponse deleteFiles(@RequestParam("ids") List<Long> ids) {
         return aliOssFileService.deleteFiles(ids);
+    }
+
+    @Operation(summary = "restore", description = "从回收站恢复资料（仅最新版本可恢复，恢复后重新参与检索）")
+    @PostMapping("/restore")
+    public BaseResponse restoreFiles(@RequestParam("ids") List<Long> ids) {
+        return aliOssFileService.restoreFiles(ids);
+    }
+
+    @Operation(summary = "purge", description = "彻底删除回收站中的资料（清理向量、原文件、结构化表与提醒，不可恢复）")
+    @DeleteMapping("/purge")
+    public BaseResponse purgeFiles(@RequestParam("ids") List<Long> ids) {
+        return aliOssFileService.purgeFiles(ids);
+    }
+
+    @Operation(summary = "fileVersions", description = "查询同一资料的全部版本（按版本号倒序）")
+    @GetMapping("/file/versions")
+    public BaseResponse<List<AliOssFile>> listFileVersions(@RequestParam("id") Long id) {
+        try {
+            return ResultUtils.success(aliOssFileService.listVersions(id));
+        } catch (IllegalArgumentException e) {
+            return ResultUtils.error(ErrorCode.NOT_FOUND_ERROR, e.getMessage());
+        }
+    }
+
+    @Operation(summary = "fileDiff", description = "对比同一资料两个版本的正文差异（行级 diff）")
+    @GetMapping("/file/diff")
+    public BaseResponse<VersionDiffVO> diffFileVersions(@RequestParam("fromId") Long fromId,
+                                                        @RequestParam("toId") Long toId) {
+        try {
+            return ResultUtils.success(versionDiffService.diff(fromId, toId));
+        } catch (IllegalArgumentException e) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
+        } catch (IllegalStateException e) {
+            return ResultUtils.error(ErrorCode.SYSTEM_ERROR, e.getMessage());
+        } catch (Exception e) {
+            log.error("资料版本对比失败: fromId={}, toId={}", fromId, toId, e);
+            return ResultUtils.error(ErrorCode.SYSTEM_ERROR, "版本对比失败：" + e.getMessage());
+        }
+    }
+
+    @Operation(summary = "updateFileMeta", description = "编辑资料属性：负责人、复核周期、生效/失效时间")
+    @PostMapping("/file/meta")
+    public BaseResponse updateFileMeta(@RequestBody FileMetaUpdateRequest request) {
+        if (request == null || request.getId() == null) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "缺少文件 ID");
+        }
+        try {
+            return ResultUtils.success(kbLifecycleService.updateMeta(request));
+        } catch (IllegalArgumentException e) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
+        }
     }
 
 
@@ -484,7 +538,7 @@ public class KnowledgeController {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
         }
         try {
-            Date effectiveTo = parseEffectiveDate(request.getEffectiveTo());
+            Date effectiveTo = LifecycleDates.parseDue(request.getEffectiveTo());
             String message = kbLifecycleService.renew(request.getIds(), effectiveTo,
                     request.getReviewCycleDays(), request.getOwner());
             return ResultUtils.success(message);
@@ -518,26 +572,4 @@ public class KnowledgeController {
         return ResultUtils.success(kbLifecycleService.scan());
     }
 
-    /**
-     * 解析失效时间：支持 yyyy-MM-dd（按当天 23:59:59 失效）、yyyy-MM-dd HH:mm:ss 与 ISO LocalDateTime。
-     */
-    private static Date parseEffectiveDate(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        String value = raw.trim();
-        try {
-            ZoneId zone = ZoneId.systemDefault();
-            if (value.length() == 10) {
-                LocalDate date = LocalDate.parse(value, DateTimeFormatter.ISO_LOCAL_DATE);
-                return Date.from(date.atTime(23, 59, 59).atZone(zone).toInstant());
-            }
-            if (value.contains("T")) {
-                return Date.from(LocalDateTime.parse(value, DateTimeFormatter.ISO_LOCAL_DATE_TIME).atZone(zone).toInstant());
-            }
-            return Date.from(LocalDateTime.parse(value, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")).atZone(zone).toInstant());
-        } catch (Exception e) {
-            throw new IllegalArgumentException("时间格式不正确，应为 yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss");
-        }
-    }
 }

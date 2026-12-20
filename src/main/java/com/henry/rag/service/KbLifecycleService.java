@@ -5,9 +5,11 @@ import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.entity.LifecycleNotice;
 import com.henry.rag.mapper.AliOssFileMapper;
 import com.henry.rag.mapper.LifecycleNoticeMapper;
+import com.henry.rag.pojo.dto.FileMetaUpdateRequest;
 import com.henry.rag.pojo.vo.LifecycleScanVO;
 import com.henry.rag.utils.DocLifecyclePolicy;
 import com.henry.rag.utils.DocVersioning;
+import com.henry.rag.utils.LifecycleDates;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -35,6 +37,7 @@ public class KbLifecycleService {
     private final AliOssFileMapper aliOssFileMapper;
     private final LifecycleNoticeMapper noticeMapper;
     private final JdbcTemplate jdbcTemplate;
+    private final LifecycleNotifier lifecycleNotifier;
 
     @Value("${kb.lifecycle.remind-days:" + DocLifecyclePolicy.DEFAULT_REMIND_DAYS + "}")
     private int remindDays = DocLifecyclePolicy.DEFAULT_REMIND_DAYS;
@@ -78,6 +81,7 @@ public class KbLifecycleService {
         int window = remindDays > 0 ? remindDays : DocLifecyclePolicy.DEFAULT_REMIND_DAYS;
         int expired = 0;
         int reminded = 0;
+        List<LifecycleNotice> newNotices = new ArrayList<>();
         List<AliOssFile> files;
         try {
             files = aliOssFileMapper.selectList(new LambdaQueryWrapper<AliOssFile>()
@@ -102,24 +106,35 @@ public class KbLifecycleService {
                     // 临期提醒已被实际过期取代，直接关闭
                     closePendingNotices(fileId(file), DocLifecyclePolicy.NOTICE_EXPIRING,
                             DocLifecyclePolicy.NOTICE_CLOSED, null);
-                    upsertPendingNotice(file, DocLifecyclePolicy.NOTICE_EXPIRED, due,
+                    LifecycleNotice created = upsertPendingNotice(file, DocLifecyclePolicy.NOTICE_EXPIRED, due,
                             "资料「" + file.getFileName() + "」已于 " + formatDate(due) + " 过期，已自动停止参与检索，请续期或重新上传新版本",
                             now);
+                    if (created != null) {
+                        newNotices.add(created);
+                    }
                     expired++;
                 } else if (DocLifecyclePolicy.shouldRemind(file, now, window)) {
                     long days = DocLifecyclePolicy.daysUntil(due, now);
-                    upsertPendingNotice(file, DocLifecyclePolicy.NOTICE_EXPIRING, due,
+                    LifecycleNotice created = upsertPendingNotice(file, DocLifecyclePolicy.NOTICE_EXPIRING, due,
                             "资料「" + file.getFileName() + "」将于 " + formatDate(due) + " 到期（剩余 " + days + " 天），请及时续期或上传新版本",
                             now);
+                    if (created != null) {
+                        newNotices.add(created);
+                    }
                     reminded++;
                 }
             } catch (Exception e) {
                 log.warn("扫描资料 {} 生命周期失败: {}", file.getId(), e.getMessage());
             }
         }
+        // 新产生的提醒统一推送一次，避免逐条刷屏；未配置 Webhook 时仅记录日志
+        if (!newNotices.isEmpty()) {
+            lifecycleNotifier.notifyNotices(newNotices);
+        }
         return LifecycleScanVO.builder()
                 .expiredCount(expired)
                 .remindedCount(reminded)
+                .newNoticeCount(newNotices.size())
                 .scannedAt(now)
                 .build();
     }
@@ -237,7 +252,10 @@ public class KbLifecycleService {
         return list == null ? new ArrayList<>() : list;
     }
 
-    private void upsertPendingNotice(AliOssFile file, String type, Date due, String message, Date now) {
+    /**
+     * 新建或更新待处理提醒；新建时返回该提醒（用于推送与计数），更新已有提醒返回 null。
+     */
+    private LifecycleNotice upsertPendingNotice(AliOssFile file, String type, Date due, String message, Date now) {
         Long fileId = fileId(file);
         List<LifecycleNotice> pending = noticeMapper.selectList(new LambdaQueryWrapper<LifecycleNotice>()
                 .eq(LifecycleNotice::getFileId, fileId)
@@ -255,9 +273,9 @@ public class KbLifecycleService {
             existing.setMessage(message);
             existing.setUpdateTime(now);
             noticeMapper.updateById(existing);
-            return;
+            return null;
         }
-        noticeMapper.insert(LifecycleNotice.builder()
+        LifecycleNotice created = LifecycleNotice.builder()
                 .fileId(fileId)
                 .fileName(file.getFileName())
                 .docKey(file.getDocKey())
@@ -269,7 +287,98 @@ public class KbLifecycleService {
                 .status(DocLifecyclePolicy.NOTICE_PENDING)
                 .createTime(now)
                 .updateTime(now)
-                .build());
+                .build();
+        noticeMapper.insert(created);
+        return created;
+    }
+
+    /**
+     * 编辑资料属性：负责人、复核周期、生效/失效时间。
+     *
+     * <p>字段为 null 表示不修改；字符串空串表示清空（失效时间为空即长期有效）；
+     * reviewCycleDays 传 0 或负数表示清空。已过期资料把失效时间改为空或未来时间会自动恢复生效。</p>
+     */
+    public String updateMeta(FileMetaUpdateRequest request) {
+        if (request == null || request.getId() == null) {
+            throw new IllegalArgumentException("缺少文件 ID");
+        }
+        AliOssFile file = aliOssFileMapper.selectById(request.getId());
+        if (file == null) {
+            throw new IllegalArgumentException("未找到对应的知识库资料");
+        }
+        String status = file.getDocStatus();
+        if (DocVersioning.STATUS_SUPERSEDED.equalsIgnoreCase(status)
+                || DocVersioning.STATUS_DELETED.equalsIgnoreCase(status)
+                || DocVersioning.STATUS_ARCHIVED.equalsIgnoreCase(status)) {
+            throw new IllegalArgumentException("已被替代、已归档或已删除的资料不能编辑，请先恢复或上传新版本");
+        }
+
+        // 先算出修改后的值并完成校验，校验失败时不影响实体
+        String newOwner = file.getOwner();
+        if (request.getOwner() != null) {
+            String owner = request.getOwner().trim();
+            newOwner = owner.isEmpty() ? null : owner;
+        }
+        Integer newCycle = file.getReviewCycleDays();
+        if (request.getReviewCycleDays() != null) {
+            newCycle = request.getReviewCycleDays() > 0 ? request.getReviewCycleDays() : null;
+        }
+        Date newFrom = file.getEffectiveFrom();
+        if (request.getEffectiveFrom() != null) {
+            newFrom = LifecycleDates.parseStart(request.getEffectiveFrom());
+        }
+        Date newTo = file.getEffectiveTo();
+        if (request.getEffectiveTo() != null) {
+            newTo = LifecycleDates.parseDue(request.getEffectiveTo());
+        }
+        if (newFrom != null && newTo != null && !newTo.after(newFrom)) {
+            throw new IllegalArgumentException("失效时间必须晚于生效时间");
+        }
+
+        Date now = new Date();
+        boolean wasExpired = DocVersioning.STATUS_EXPIRED.equalsIgnoreCase(status);
+        boolean restored = false;
+        if (wasExpired) {
+            // 已过期资料：失效时间（或按复核周期推算的下次到期时间）不再已过 → 恢复生效
+            Date due = newTo;
+            if (due == null && newCycle != null && newCycle > 0) {
+                Date base = newFrom != null ? newFrom : file.getCreateTime();
+                if (base != null) {
+                    due = new Date(base.getTime() + newCycle * DAY_MS);
+                }
+            }
+            if (due == null || due.after(now)) {
+                restored = true;
+            }
+        } else if (newTo != null && !newTo.after(now)) {
+            throw new IllegalArgumentException("失效时间必须晚于当前时间，如需立即停用请使用下线");
+        }
+
+        file.setOwner(newOwner);
+        file.setReviewCycleDays(newCycle);
+        file.setEffectiveFrom(newFrom);
+        file.setEffectiveTo(newTo);
+        if (restored) {
+            file.setDocStatus(DocVersioning.STATUS_ACTIVE);
+            closeNoticesForFile(fileId(file), DocLifecyclePolicy.ACTION_RENEW);
+        }
+        file.setUpdateTime(now);
+        aliOssFileMapper.updateById(file);
+        return restored ? "资料信息已更新，资料已恢复生效" : "资料信息已更新";
+    }
+
+    /**
+     * 彻底删除资料时清理其生命周期提醒。
+     */
+    public void deleteNoticesForFile(Long fileId) {
+        if (fileId == null) {
+            return;
+        }
+        try {
+            noticeMapper.delete(new LambdaQueryWrapper<LifecycleNotice>().eq(LifecycleNotice::getFileId, fileId));
+        } catch (Exception e) {
+            log.warn("删除资料 {} 的生命周期提醒失败: {}", fileId, e.getMessage());
+        }
     }
 
     private void closePendingNotices(Long fileId, String noticeType, String newStatus, String action) {

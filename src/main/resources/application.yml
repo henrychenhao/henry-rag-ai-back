@@ -71,6 +71,14 @@ henry:
     user-token-name: authorization
 
 
+kb:
+  lifecycle:
+    # 到期前多少天进入临期提醒
+    remind-days: 7
+    # 资料到期提醒推送 Webhook（钉钉/企业微信群机器人地址，为空只记录日志）
+    webhook:
+      url: ""
+
 logging:
   level:
     org:
