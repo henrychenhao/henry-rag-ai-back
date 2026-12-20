@@ -135,12 +135,15 @@ public class RagOrchestrator {
     private final ToolCallingService toolCallingService;
     private final AliOssFileMapper aliOssFileMapper;
     private final DocLifecycleGuard docLifecycleGuard;
+    private final DocumentReranker documentReranker;
+    private final GroundednessValidator groundednessValidator;
     private final ExecutorService mapExecutor;
 
     public RagOrchestrator(ChatModel chatModel, ChatMemory chatMemory, VectorStore vectorStore,
                            QueryRouter queryRouter, StructuredQueryService structuredQueryService,
                            StructuredDataService structuredDataService, ToolCallingService toolCallingService,
-                           AliOssFileMapper aliOssFileMapper, DocLifecycleGuard docLifecycleGuard) {
+                           AliOssFileMapper aliOssFileMapper, DocLifecycleGuard docLifecycleGuard,
+                           DocumentReranker documentReranker, GroundednessValidator groundednessValidator) {
         this.memoryClient = ChatClient.builder(chatModel)
                 .defaultAdvisors(
                         PromptChatMemoryAdvisor.builder(chatMemory).build(),
@@ -154,6 +157,8 @@ public class RagOrchestrator {
         this.toolCallingService = toolCallingService;
         this.aliOssFileMapper = aliOssFileMapper;
         this.docLifecycleGuard = docLifecycleGuard;
+        this.documentReranker = documentReranker;
+        this.groundednessValidator = groundednessValidator;
         this.mapExecutor = Executors.newFixedThreadPool(MAP_CONCURRENCY, r -> {
             Thread t = new Thread(r, "rag-map-worker");
             t.setDaemon(true);
@@ -290,7 +295,8 @@ public class RagOrchestrator {
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                 .stream()
                 .content();
-        Flux<ServerSentEvent<String>> body = citedTokenStream(content, references.size())
+        Flux<ServerSentEvent<String>> body = validatedTokenStream(content, references.size(),
+                question, references)
                 .onErrorResume(e -> {
                     log.error("向量问答生成失败", e);
                     return Flux.just(tokenEvent("\n\n（生成回答时出现异常，请稍后重试）"));
@@ -306,8 +312,10 @@ public class RagOrchestrator {
             // 相似度阈值可能导致范围内召回为空，放宽阈值再试一次
             docs = docLifecycleGuard.keepActive(searchVector(question, filter, VECTOR_TOP_K, 0.0));
         }
-        // 过滤低相关长尾分片：避免无关文档（如问考勤却召回分班表）混入上下文与来源列表
-        return RelevanceFilter.filter(docs == null ? List.of() : docs);
+        // 过滤低相关长尾分片：避免无关文档（如问考勤却召回分班表）混入上下文与来源列表；
+        // 再用精排模型按问题相关性重排并丢弃低分片段
+        List<Document> filtered = RelevanceFilter.filter(docs == null ? List.of() : docs);
+        return documentReranker.rerank(question, filtered);
     }
 
     private List<Document> searchVector(String query, String filter, int topK, double threshold) {
@@ -962,6 +970,53 @@ public class RagOrchestrator {
                         return tail.isEmpty() ? Flux.empty() : Flux.just(tail);
                     }))
                     .map(RagOrchestrator::tokenEvent);
+        });
+    }
+
+    /**
+     * 向量问答专用：流式输出并同步累积完整回答，流结束后追加生成后校验事件（grounding）。
+     * 校验在独立线程池执行，不阻塞已下发的回答内容；校验失败不影响主流程。
+     */
+    private Flux<ServerSentEvent<String>> validatedTokenStream(Flux<String> content, int maxIndex,
+                                                              String question, List<SourceReference> references) {
+        return Flux.defer(() -> {
+            CitationStreamSanitizer sanitizer = new CitationStreamSanitizer(maxIndex);
+            StringBuilder answer = new StringBuilder();
+            Flux<ServerSentEvent<String>> tokens = content.filter(Objects::nonNull)
+                    .concatMapIterable(token -> {
+                        String out = sanitizer.accept(token);
+                        if (out.isEmpty()) {
+                            return List.<ServerSentEvent<String>>of();
+                        }
+                        answer.append(out);
+                        return List.of(tokenEvent(out));
+                    })
+                    .concatWith(Flux.defer(() -> {
+                        String tail = sanitizer.flush();
+                        if (tail.isEmpty()) {
+                            return Flux.empty();
+                        }
+                        answer.append(tail);
+                        return Flux.just(tokenEvent(tail));
+                    }));
+            Flux<ServerSentEvent<String>> grounding = Flux.defer(() -> {
+                        try {
+                            GroundingResult result = groundednessValidator.validate(
+                                    question, answer.toString(), references);
+                            if (result == null || GroundingResult.STATUS_SKIPPED.equals(result.getStatus())) {
+                                return Flux.empty();
+                            }
+                            return Flux.just(ServerSentEvent.<String>builder()
+                                    .event("grounding")
+                                    .data(JSON.toJSONString(result))
+                                    .build());
+                        } catch (Exception e) {
+                            log.warn("生成后校验失败，跳过校验事件: {}", e.getMessage());
+                            return Flux.empty();
+                        }
+                    })
+                    .subscribeOn(Schedulers.boundedElastic());
+            return tokens.concatWith(grounding);
         });
     }
 

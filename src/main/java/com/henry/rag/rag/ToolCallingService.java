@@ -75,13 +75,16 @@ public class ToolCallingService {
     private final StructuredQueryService structuredQueryService;
     private final VectorStore vectorStore;
     private final DocLifecycleGuard docLifecycleGuard;
+    private final DocumentReranker documentReranker;
 
     public ToolCallingService(ChatModel chatModel, StructuredQueryService structuredQueryService,
-                              VectorStore vectorStore, DocLifecycleGuard docLifecycleGuard) {
+                              VectorStore vectorStore, DocLifecycleGuard docLifecycleGuard,
+                              DocumentReranker documentReranker) {
         this.chatModel = chatModel;
         this.structuredQueryService = structuredQueryService;
         this.vectorStore = vectorStore;
         this.docLifecycleGuard = docLifecycleGuard;
+        this.documentReranker = documentReranker;
     }
 
     /**
@@ -302,8 +305,9 @@ public class ToolCallingService {
             // 限定范围内相似度阈值可能过高，放宽阈值再试一次
             docs = docLifecycleGuard.keepActive(doSearch(query, filter, 0.0));
         }
-        // 与向量问答一致：过滤低相关长尾分片，避免无关文档进入工具结果与溯源引用
-        return RelevanceFilter.filter(dedupe(docs));
+        // 与向量问答一致：过滤低相关长尾分片，再按问题相关性精排
+        List<Document> filtered = RelevanceFilter.filter(dedupe(docs));
+        return documentReranker.rerank(query, filtered);
     }
 
     private List<Document> doSearch(String query, String filter, double threshold) {

@@ -17,6 +17,10 @@ spring:
         engines: "duckduckgo,google,bing,brave,mojeek,presearch,qwant,startpage,yahoo,arxiv,crossref,google_scholar,internetarchivescholar,semantic_scholar"
     dashscope:
       api-key: ${henry.dashscope.api-key}
+      chat:
+        options:
+          # 知识库问答以忠实复述资料为主，低温度降低模型自由发挥
+          temperature: 0.2
 
     vectorstore:
       milvus:
@@ -78,6 +82,26 @@ kb:
     # 资料到期提醒推送 Webhook（钉钉/企业微信群机器人地址，为空只记录日志）
     webhook:
       url: ""
+  rag:
+    # 向量召回后的精排（DashScope gte-rerank-v2），失败或超时时自动降级为原向量排序
+    rerank:
+      enabled: true
+      model: gte-rerank-v2
+      # 精排后最多保留的分片数
+      top-n: 6
+      # 低于该精排分数的分片直接丢弃，避免无关片段进入上下文
+      min-score: 0.05
+      # 精排接口超时（毫秒），超时即降级不影响回答
+      timeout-ms: 4000
+      base-url: https://dashscope.aliyuncs.com
+  guard:
+    # 生成后回答校验（不改变流式输出，只在回答结束后追加校验结论）
+    grounding:
+      enabled: true
+      # 使用大模型逐条核查结论是否有资料支撑（会多一次模型调用）
+      llm-enabled: true
+      # 语义核查超时（毫秒），超时则只返回规则校验结果，不阻塞回答收尾
+      timeout-ms: 12000
 
 logging:
   level:

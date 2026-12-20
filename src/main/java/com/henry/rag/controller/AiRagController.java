@@ -1,5 +1,7 @@
 package com.henry.rag.controller;
 
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
 import com.henry.rag.annotation.Loggable;
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.context.BaseContext;
@@ -79,10 +81,14 @@ public class AiRagController {
         // 收集流式回答与 meta（路由/来源引用），流结束（完成/取消/异常）后统一落库，异常中断也保留已生成的部分
         StringBuilder answerCollector = new StringBuilder();
         AtomicReference<String> metaCollector = new AtomicReference<>();
+        AtomicReference<String> groundingCollector = new AtomicReference<>();
         return ragOrchestrator.answer(message, sources, conversationId)
                 .doOnNext(event -> {
                     if ("meta".equals(event.event()) && event.data() != null) {
                         metaCollector.set(event.data());
+                    }
+                    if ("grounding".equals(event.event()) && event.data() != null) {
+                        groundingCollector.set(event.data());
                     }
                     if ("message".equals(event.event()) && event.data() != null) {
                         answerCollector.append(event.data());
@@ -91,8 +97,30 @@ public class AiRagController {
                 .doFinally(signal -> {
                     String answer = answerCollector.toString();
                     if (sessionValid && !answer.isBlank()) {
-                        chatSessionService.saveMessage(sessionId, ROLE_ASSISTANT, answer, metaCollector.get());
+                        chatSessionService.saveMessage(sessionId, ROLE_ASSISTANT, answer,
+                                mergeGroundingIntoMeta(metaCollector.get(), groundingCollector.get()));
                     }
                 });
+    }
+
+    /**
+     * 把流结束后下发的回答校验结果合并进 meta JSON，随消息历史一起持久化，
+     * 重新打开会话时仍能看到当次回答的校验结论。
+     */
+    private static String mergeGroundingIntoMeta(String metaJson, String groundingJson) {
+        if (metaJson == null || metaJson.isBlank() || groundingJson == null || groundingJson.isBlank()) {
+            return metaJson;
+        }
+        try {
+            JSONObject metaObj = JSON.parseObject(metaJson);
+            if (metaObj == null) {
+                return metaJson;
+            }
+            metaObj.put("grounding", JSON.parseObject(groundingJson));
+            return metaObj.toJSONString();
+        } catch (Exception e) {
+            log.warn("合并回答校验结果到 meta 失败: {}", e.getMessage());
+            return metaJson;
+        }
     }
 }
