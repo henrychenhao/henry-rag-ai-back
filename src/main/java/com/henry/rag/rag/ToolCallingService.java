@@ -74,12 +74,14 @@ public class ToolCallingService {
     private final ChatModel chatModel;
     private final StructuredQueryService structuredQueryService;
     private final VectorStore vectorStore;
+    private final DocLifecycleGuard docLifecycleGuard;
 
     public ToolCallingService(ChatModel chatModel, StructuredQueryService structuredQueryService,
-                              VectorStore vectorStore) {
+                              VectorStore vectorStore, DocLifecycleGuard docLifecycleGuard) {
         this.chatModel = chatModel;
         this.structuredQueryService = structuredQueryService;
         this.vectorStore = vectorStore;
+        this.docLifecycleGuard = docLifecycleGuard;
     }
 
     /**
@@ -294,10 +296,11 @@ public class ToolCallingService {
 
     private List<Document> searchVector(String query, List<String> scopeFiles) {
         String filter = ScopeFilterBuilder.build(scopeFiles);
-        List<Document> docs = doSearch(query, filter, SEARCH_THRESHOLD);
+        // 剔除已下线/已过期资料的分片，再做空结果判定，避免旧版或过期资料进入工具结果
+        List<Document> docs = docLifecycleGuard.keepActive(doSearch(query, filter, SEARCH_THRESHOLD));
         if (docs.isEmpty() && filter != null) {
             // 限定范围内相似度阈值可能过高，放宽阈值再试一次
-            docs = doSearch(query, filter, 0.0);
+            docs = docLifecycleGuard.keepActive(doSearch(query, filter, 0.0));
         }
         // 与向量问答一致：过滤低相关长尾分片，避免无关文档进入工具结果与溯源引用
         return RelevanceFilter.filter(dedupe(docs));

@@ -21,10 +21,11 @@ public interface AliOssFileService extends IService<AliOssFile> {
     BaseResponse downloadFiles(List<Long> ids);
 
     /**
-     * 查询某个逻辑文档（doc_key）当前的生效版本；历史数据 doc_key 为空时按规范化文件名匹配并回填。
+     * 查询某个逻辑文档（doc_key）的最新版本（不限状态：ACTIVE / EXPIRED / SUPERSEDED 均算）；
+     * 历史数据 doc_key 为空时按规范化文件名匹配并回填。
      *
      * @param docKey {@link com.henry.rag.utils.DocVersioning#docKey(String)} 生成的逻辑文档标识
-     * @return 当前 ACTIVE 版本；不存在返回 null
+     * @return 最新版本记录；不存在返回 null
      */
-    AliOssFile findActiveByDocKey(String docKey);
+    AliOssFile findLatestByDocKey(String docKey);
 }

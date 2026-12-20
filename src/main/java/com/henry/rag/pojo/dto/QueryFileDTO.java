@@ -14,4 +14,7 @@ public class QueryFileDTO {
     private Integer page;
     private Integer pageSize;
     private String fileName;
+
+    /** 状态筛选：ACTIVE / SUPERSEDED / EXPIRED / ARCHIVED，为空查全部 */
+    private String docStatus;
 }

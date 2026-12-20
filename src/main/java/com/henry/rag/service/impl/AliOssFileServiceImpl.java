@@ -46,42 +46,58 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
     private StructuredDataService structuredDataService;
 
     @Override
-    public AliOssFile findActiveByDocKey(String docKey) {
+    public AliOssFile findLatestByDocKey(String docKey) {
         if (docKey == null || docKey.isBlank()) {
             return null;
         }
         try {
-            AliOssFile current = aliOssFileMapper.selectOne(new LambdaQueryWrapper<AliOssFile>()
+            List<AliOssFile> versions = aliOssFileMapper.selectList(new LambdaQueryWrapper<AliOssFile>()
                     .eq(AliOssFile::getDocKey, docKey)
-                    .eq(AliOssFile::getDocStatus, DocVersioning.STATUS_ACTIVE)
                     .orderByDesc(AliOssFile::getVersion)
-                    .last("LIMIT 1"));
-            if (current != null) {
-                return current;
+                    .orderByDesc(AliOssFile::getId));
+            if (versions != null && !versions.isEmpty()) {
+                return versions.get(0);
             }
             // 兼容升级前的历史数据：doc_key 为空时按规范化文件名匹配，并把 doc_key / version 回填
             List<AliOssFile> legacy = aliOssFileMapper.selectList(new LambdaQueryWrapper<AliOssFile>()
                     .isNull(AliOssFile::getDocKey)
-                    .eq(AliOssFile::getDocStatus, DocVersioning.STATUS_ACTIVE));
+                    .orderByDesc(AliOssFile::getId));
             if (legacy != null) {
+                AliOssFile matched = null;
                 for (AliOssFile file : legacy) {
-                    if (docKey.equals(DocVersioning.docKey(file.getFileName()))) {
-                        if (file.getVersion() == null) {
-                            file.setVersion(1);
-                        }
-                        file.setDocKey(docKey);
-                        file.setUpdateTime(new java.util.Date());
-                        aliOssFileMapper.updateById(file);
-                        return file;
+                    if (!docKey.equals(DocVersioning.docKey(file.getFileName()))) {
+                        continue;
                     }
+                    if (matched == null || isNewer(file, matched)) {
+                        matched = file;
+                    }
+                }
+                if (matched != null) {
+                    if (matched.getVersion() == null) {
+                        matched.setVersion(1);
+                    }
+                    matched.setDocKey(docKey);
+                    matched.setUpdateTime(new java.util.Date());
+                    aliOssFileMapper.updateById(matched);
+                    return matched;
                 }
             }
         } catch (Exception e) {
-            log.warn("查询资料生效版本失败（docKey={}）: {}", docKey, e.getMessage());
+            log.warn("查询资料最新版本失败（docKey={}）: {}", docKey, e.getMessage());
         }
         return null;
     }
 
+    private static boolean isNewer(AliOssFile candidate, AliOssFile current) {
+        int cv = candidate.getVersion() == null ? 1 : candidate.getVersion();
+        int ov = current.getVersion() == null ? 1 : current.getVersion();
+        if (cv != ov) {
+            return cv > ov;
+        }
+        int ci = candidate.getId() == null ? Integer.MIN_VALUE : candidate.getId();
+        int oi = current.getId() == null ? Integer.MIN_VALUE : current.getId();
+        return ci > oi;
+    }
 
     /**
      * 查询文件
@@ -91,7 +107,8 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
     @Override
     public BaseResponse queryPage(QueryFileDTO request) {
         Page<AliOssFile> page = new Page<>(request.getPage(), request.getPageSize());
-        IPage<AliOssFile> fileList = aliOssFileMapper.findByFileNameContaining(page, request.getFileName());
+        IPage<AliOssFile> fileList = aliOssFileMapper.findByFileNameContaining(page, request.getFileName(),
+                request.getDocStatus() == null || request.getDocStatus().isBlank() ? null : request.getDocStatus().trim().toUpperCase());
         return ResultUtils.success(fileList);
     }
 

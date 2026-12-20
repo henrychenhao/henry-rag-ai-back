@@ -7,6 +7,7 @@ import com.henry.rag.entity.StructuredData;
 import com.henry.rag.mapper.AliOssFileMapper;
 import com.henry.rag.mapper.StructuredDataMapper;
 import com.henry.rag.rag.ScopeFilterBuilder;
+import com.henry.rag.utils.DocLifecyclePolicy;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -114,6 +115,10 @@ public class StructuredDataService {
         List<StructuredTableMeta> result = new ArrayList<>();
         for (StructuredData r : records) {
             AliOssFile file = r.getFileId() == null ? null : fileMap.get(r.getFileId());
+            // 只暴露生效资料的登记表：已下线/已过期/被替代版本的旧表即使暂未清理也不参与 Text-to-SQL
+            if (file != null && !DocLifecyclePolicy.isActive(file)) {
+                continue;
+            }
             String fileName = file == null ? "" : file.getFileName();
             if (scope != null && !scope.contains(fileName)) {
                 continue;

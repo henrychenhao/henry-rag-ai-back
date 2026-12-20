@@ -18,14 +18,19 @@ import com.henry.rag.common.BaseResponse;
 import com.henry.rag.common.ErrorCode;
 import com.henry.rag.common.ResultUtils;
 import com.henry.rag.entity.AliOssFile;
+import com.henry.rag.entity.LifecycleNotice;
+import com.henry.rag.pojo.dto.LifecycleActionRequest;
 import com.henry.rag.pojo.dto.QueryFileDTO;
 import com.henry.rag.pojo.vo.ChunkItemVO;
 import com.henry.rag.pojo.vo.ChunkPreviewVO;
 import com.henry.rag.pojo.vo.ChunkRecommendationVO;
+import com.henry.rag.pojo.vo.LifecycleScanVO;
 import com.henry.rag.service.AliOssFileService;
+import com.henry.rag.service.KbLifecycleService;
 import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.structured.StructuredTableMeta;
 import com.henry.rag.utils.AliOssUtil;
+import com.henry.rag.utils.DocLifecyclePolicy;
 import com.henry.rag.utils.DocVersioning;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -40,6 +45,10 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -74,6 +83,9 @@ public class KnowledgeController {
 
     @Autowired
     private StructuredDataService structuredDataService;
+
+    @Autowired
+    private KbLifecycleService kbLifecycleService;
 
     /**
      * 上传附件接口
@@ -141,11 +153,12 @@ public class KnowledgeController {
             throw new IllegalArgumentException("文件名不能为空");
         }
 
-        // 同一逻辑文档当前的生效版本；升级前的历史数据按规范化文件名匹配
-        AliOssFile active = aliOssFileService.findActiveByDocKey(docKey);
-        int activeVersion = active == null || active.getVersion() == null ? 0 : active.getVersion();
-        if (active != null && contentHash != null && contentHash.equalsIgnoreCase(active.getContentHash())) {
-            return "文件内容未变化，已跳过「" + originalFilename + "」（当前 v" + activeVersion + "）";
+        // 同一逻辑文档的最新版本（不限状态，已下线/已过期资料再次上传也作为新版本处理）；升级前的历史数据按规范化文件名匹配
+        AliOssFile latest = aliOssFileService.findLatestByDocKey(docKey);
+        int latestVersion = latest == null || latest.getVersion() == null ? 0 : latest.getVersion();
+        if (latest != null && DocLifecyclePolicy.isActive(latest)
+                && contentHash != null && contentHash.equalsIgnoreCase(latest.getContentHash())) {
+            return "文件内容未变化，已跳过「" + originalFilename + "」（当前 v" + latestVersion + "）";
         }
 
         // 1. 读取文件 txt pdf docx doc（Tika 解析），source 元数据保持为原文件名
@@ -180,16 +193,18 @@ public class KnowledgeController {
         String objectName = UUID.randomUUID() + extension;
         String url = aliOssUtil.upload(fileBytes, objectName);
 
-        int version = activeVersion + 1;
+        int version = latestVersion + 1;
         long now = System.currentTimeMillis();
         AliOssFile fileRecord = AliOssFile.builder()
                 .fileName(originalFilename)
                 .docKey(docKey)
                 .version(version)
                 .docStatus(DocVersioning.STATUS_ACTIVE)
-                .prevVersionId(active == null ? null : active.getId())
+                .prevVersionId(latest == null ? null : latest.getId())
                 .contentHash(contentHash)
                 .effectiveFrom(new Date(now))
+                .owner(latest == null ? null : latest.getOwner())
+                .reviewCycleDays(latest == null ? null : latest.getReviewCycleDays())
                 .url(url)
                 .chunkStrategy(options.strategyEnum().name())
                 .chunkCount(splitDocuments.size())
@@ -231,9 +246,9 @@ public class KnowledgeController {
         }
 
         // 8. 新版本就绪后切换：旧版本下线（SUPERSEDED），清理旧向量与旧结构化表
-        if (active != null) {
-            supersedeOldVersion(active);
-            return "文件上传成功：「" + originalFilename + "」已更新为 v" + version + "，旧版本 v" + activeVersion + " 已下线";
+        if (latest != null) {
+            supersedeOldVersion(latest);
+            return "文件上传成功：「" + originalFilename + "」已更新为 v" + version + "，旧版本 v" + latestVersion + " 已下线";
         }
         return "文件上传成功";
     }
@@ -280,6 +295,13 @@ public class KnowledgeController {
             aliOssFileService.updateById(previous);
         } catch (Exception e) {
             log.error("旧版本 {} 状态更新为 SUPERSEDED 失败", previous.getId(), e);
+        }
+        if (previous.getId() != null) {
+            try {
+                kbLifecycleService.closeNoticesForFile(previous.getId().longValue(), DocLifecyclePolicy.ACTION_SUPERSEDED);
+            } catch (Exception e) {
+                log.warn("关闭旧版本 {} 待处理提醒失败: {}", previous.getId(), e.getMessage());
+            }
         }
         try {
             List<String> oldVectorIds = previous.getVectorId() == null || previous.getVectorId().isBlank()
@@ -451,5 +473,71 @@ public class KnowledgeController {
     @GetMapping("/structured/list")
     public BaseResponse<List<StructuredTableMeta>> listStructuredData() {
         return ResultUtils.success(structuredDataService.listTables(List.of()));
+    }
+
+    // ==================== 资料生命周期：续期 / 下线 / 到期提醒 ====================
+
+    @Operation(summary = "renewFiles", description = "资料续期：设置新的失效时间并恢复生效，同时关闭待处理提醒")
+    @PostMapping("/lifecycle/renew")
+    public BaseResponse renewFiles(@RequestBody LifecycleActionRequest request) {
+        if (request == null) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
+        }
+        try {
+            Date effectiveTo = parseEffectiveDate(request.getEffectiveTo());
+            String message = kbLifecycleService.renew(request.getIds(), effectiveTo,
+                    request.getReviewCycleDays(), request.getOwner());
+            return ResultUtils.success(message);
+        } catch (IllegalArgumentException e) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
+        }
+    }
+
+    @Operation(summary = "offlineFiles", description = "资料下线：立即停止参与检索（保留向量与原件，可续期恢复）")
+    @PostMapping("/lifecycle/offline")
+    public BaseResponse offlineFiles(@RequestBody LifecycleActionRequest request) {
+        if (request == null) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
+        }
+        try {
+            return ResultUtils.success(kbLifecycleService.offline(request.getIds()));
+        } catch (IllegalArgumentException e) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, e.getMessage());
+        }
+    }
+
+    @Operation(summary = "listLifecycleNotices", description = "查询资料生命周期提醒，status 默认 PENDING，可传 ALL / DONE / CLOSED")
+    @GetMapping("/lifecycle/notices")
+    public BaseResponse<List<LifecycleNotice>> listLifecycleNotices(@RequestParam(required = false) String status) {
+        return ResultUtils.success(kbLifecycleService.listNotices(status));
+    }
+
+    @Operation(summary = "scanLifecycle", description = "手动触发资料生命周期扫描（自动过期 + 临期提醒），与每日定时任务逻辑一致")
+    @PostMapping("/lifecycle/scan")
+    public BaseResponse<LifecycleScanVO> scanLifecycle() {
+        return ResultUtils.success(kbLifecycleService.scan());
+    }
+
+    /**
+     * 解析失效时间：支持 yyyy-MM-dd（按当天 23:59:59 失效）、yyyy-MM-dd HH:mm:ss 与 ISO LocalDateTime。
+     */
+    private static Date parseEffectiveDate(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String value = raw.trim();
+        try {
+            ZoneId zone = ZoneId.systemDefault();
+            if (value.length() == 10) {
+                LocalDate date = LocalDate.parse(value, DateTimeFormatter.ISO_LOCAL_DATE);
+                return Date.from(date.atTime(23, 59, 59).atZone(zone).toInstant());
+            }
+            if (value.contains("T")) {
+                return Date.from(LocalDateTime.parse(value, DateTimeFormatter.ISO_LOCAL_DATE_TIME).atZone(zone).toInstant());
+            }
+            return Date.from(LocalDateTime.parse(value, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")).atZone(zone).toInstant());
+        } catch (Exception e) {
+            throw new IllegalArgumentException("时间格式不正确，应为 yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss");
+        }
     }
 }

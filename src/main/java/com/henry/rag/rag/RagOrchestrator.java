@@ -8,6 +8,7 @@ import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.structured.StructuredQueryResult;
 import com.henry.rag.structured.StructuredQueryService;
 import com.henry.rag.structured.StructuredTableMeta;
+import com.henry.rag.utils.DocLifecyclePolicy;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
@@ -133,12 +134,13 @@ public class RagOrchestrator {
     private final StructuredDataService structuredDataService;
     private final ToolCallingService toolCallingService;
     private final AliOssFileMapper aliOssFileMapper;
+    private final DocLifecycleGuard docLifecycleGuard;
     private final ExecutorService mapExecutor;
 
     public RagOrchestrator(ChatModel chatModel, ChatMemory chatMemory, VectorStore vectorStore,
                            QueryRouter queryRouter, StructuredQueryService structuredQueryService,
                            StructuredDataService structuredDataService, ToolCallingService toolCallingService,
-                           AliOssFileMapper aliOssFileMapper) {
+                           AliOssFileMapper aliOssFileMapper, DocLifecycleGuard docLifecycleGuard) {
         this.memoryClient = ChatClient.builder(chatModel)
                 .defaultAdvisors(
                         PromptChatMemoryAdvisor.builder(chatMemory).build(),
@@ -151,6 +153,7 @@ public class RagOrchestrator {
         this.structuredDataService = structuredDataService;
         this.toolCallingService = toolCallingService;
         this.aliOssFileMapper = aliOssFileMapper;
+        this.docLifecycleGuard = docLifecycleGuard;
         this.mapExecutor = Executors.newFixedThreadPool(MAP_CONCURRENCY, r -> {
             Thread t = new Thread(r, "rag-map-worker");
             t.setDaemon(true);
@@ -297,10 +300,11 @@ public class RagOrchestrator {
 
     private List<Document> retrieveVectorDocs(String question, List<String> scopeFiles) {
         String filter = ScopeFilterBuilder.build(scopeFiles);
-        List<Document> docs = searchVector(question, filter, VECTOR_TOP_K, VECTOR_THRESHOLD);
+        // 先剔除已下线/已过期资料的分片，再做空结果判定与相关性过滤
+        List<Document> docs = docLifecycleGuard.keepActive(searchVector(question, filter, VECTOR_TOP_K, VECTOR_THRESHOLD));
         if ((docs == null || docs.isEmpty()) && filter != null) {
             // 相似度阈值可能导致范围内召回为空，放宽阈值再试一次
-            docs = searchVector(question, filter, VECTOR_TOP_K, 0.0);
+            docs = docLifecycleGuard.keepActive(searchVector(question, filter, VECTOR_TOP_K, 0.0));
         }
         // 过滤低相关长尾分片：避免无关文档（如问考勤却召回分班表）混入上下文与来源列表
         return RelevanceFilter.filter(docs == null ? List.of() : docs);
@@ -515,7 +519,7 @@ public class RagOrchestrator {
                 builder.filterExpression(filter);
             }
             List<Document> docs = vectorStore.similaritySearch(builder.build());
-            return docs == null ? List.of() : docs;
+            return docLifecycleGuard.keepActive(docs == null ? List.of() : docs);
         } catch (Exception e) {
             log.warn("Map-Reduce 取全量分片失败: {}", e.getMessage());
             return List.of();
@@ -532,6 +536,9 @@ public class RagOrchestrator {
             int total = 0;
             for (AliOssFile file : files) {
                 if (scope != null && !scope.contains(file.getFileName())) {
+                    continue;
+                }
+                if (!DocLifecyclePolicy.isActive(file)) {
                     continue;
                 }
                 if (file.getChunkCount() != null && file.getChunkCount() > 0) {

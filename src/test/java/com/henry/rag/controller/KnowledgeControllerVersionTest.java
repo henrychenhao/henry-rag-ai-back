@@ -6,8 +6,10 @@ import com.henry.rag.chunking.ChunkingService;
 import com.henry.rag.common.BaseResponse;
 import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.service.AliOssFileService;
+import com.henry.rag.service.KbLifecycleService;
 import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.utils.AliOssUtil;
+import com.henry.rag.utils.DocLifecyclePolicy;
 import com.henry.rag.utils.DocVersioning;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,6 +59,8 @@ class KnowledgeControllerVersionTest {
     private AliOssFileService aliOssFileService;
     @Mock
     private StructuredDataService structuredDataService;
+    @Mock
+    private KbLifecycleService kbLifecycleService;
 
     @InjectMocks
     private KnowledgeController controller;
@@ -88,7 +92,7 @@ class KnowledgeControllerVersionTest {
 
     @Test
     void firstUploadCreatesVersionOneWithDocKeyAndHash() {
-        when(aliOssFileService.findActiveByDocKey(docKey)).thenReturn(null);
+        when(aliOssFileService.findLatestByDocKey(docKey)).thenReturn(null);
         stubNewRecordSaved(1001);
 
         BaseResponse response = controller.upload(List.of(file("制度 v1")), new ChunkingOptions());
@@ -128,7 +132,7 @@ class KnowledgeControllerVersionTest {
                 .contentHash(DocVersioning.sha256("制度 v1"))
                 .vectorId("[\"v1\"]")
                 .build();
-        when(aliOssFileService.findActiveByDocKey(docKey)).thenReturn(active);
+        when(aliOssFileService.findLatestByDocKey(docKey)).thenReturn(active);
 
         BaseResponse response = controller.upload(List.of(file("制度 v1")), new ChunkingOptions());
 
@@ -150,7 +154,7 @@ class KnowledgeControllerVersionTest {
                 .vectorId("[\"old-a\",\"old-b\"]")
                 .url("https://oss.example.com/old.txt")
                 .build();
-        when(aliOssFileService.findActiveByDocKey(docKey)).thenReturn(active);
+        when(aliOssFileService.findLatestByDocKey(docKey)).thenReturn(active);
         stubNewRecordSaved(1002);
 
         BaseResponse response = controller.upload(List.of(file("制度 v2")), new ChunkingOptions());
@@ -175,6 +179,7 @@ class KnowledgeControllerVersionTest {
 
         verify(vectorStore).delete(List.of("old-a", "old-b"));
         verify(structuredDataService).deleteByFileId(1001L);
+        verify(kbLifecycleService).closeNoticesForFile(1001L, DocLifecyclePolicy.ACTION_SUPERSEDED);
         verify(vectorStore).add(anyList());
         verify(aliOssUtil, never()).deleteOss(anyString());
     }
@@ -188,7 +193,7 @@ class KnowledgeControllerVersionTest {
                 .vectorId("[\"old-a\"]")
                 .url("https://oss.example.com/old.txt")
                 .build();
-        when(aliOssFileService.findActiveByDocKey(docKey)).thenReturn(active);
+        when(aliOssFileService.findLatestByDocKey(docKey)).thenReturn(active);
         stubNewRecordSaved(1002);
         doThrow(new RuntimeException("milvus down")).when(vectorStore).add(anyList());
 
@@ -204,5 +209,6 @@ class KnowledgeControllerVersionTest {
         verify(aliOssFileService).removeById(1002);
         verify(aliOssUtil).deleteOss("https://oss.example.com/new.txt");
         verify(structuredDataService).deleteByFileId(1002L);
+        verify(kbLifecycleService, never()).closeNoticesForFile(anyLong(), anyString());
     }
 }

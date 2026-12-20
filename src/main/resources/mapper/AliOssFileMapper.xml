@@ -30,6 +30,9 @@
     <select id="findByFileNameContaining" resultType="com.henry.rag.entity.AliOssFile">
         SELECT * FROM ali_oss_file
         WHERE file_name LIKE CONCAT('%', #{fileName}, '%')
+        <if test="docStatus != null and docStatus != ''">
+            AND doc_status = #{docStatus}
+        </if>
         ORDER BY id
     </select>
 </mapper>
