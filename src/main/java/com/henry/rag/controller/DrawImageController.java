@@ -36,6 +36,7 @@ import java.net.URL;
 
 @RestController
 @RequestMapping(ApplicationConstant.API_VERSION + "/draw")
+@com.henry.rag.annotation.AdminOnly
 public class DrawImageController {
 
 	private final ImageModel imageModel;

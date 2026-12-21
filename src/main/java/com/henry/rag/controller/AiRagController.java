@@ -2,6 +2,7 @@ package com.henry.rag.controller;
 
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONObject;
+import com.henry.rag.access.AccessControlService;
 import com.henry.rag.annotation.Loggable;
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.common.BaseResponse;
@@ -49,17 +50,20 @@ public class AiRagController {
     private final ChatSessionService chatSessionService;
     private final SensitiveWordService sensitiveWordService;
     private final QaLogService qaLogService;
+    private final AccessControlService accessControlService;
 
     /** 线上问答观测开关：关闭后不写 kb_qa_log，也不下发 qa 事件与反馈入口 */
     @Value("${kb.eval.online-logging-enabled:true}")
     private boolean qaLoggingEnabled = true;
 
     public AiRagController(RagOrchestrator ragOrchestrator, ChatSessionService chatSessionService,
-                           SensitiveWordService sensitiveWordService, QaLogService qaLogService) {
+                           SensitiveWordService sensitiveWordService, QaLogService qaLogService,
+                           AccessControlService accessControlService) {
         this.ragOrchestrator = ragOrchestrator;
         this.chatSessionService = chatSessionService;
         this.sensitiveWordService = sensitiveWordService;
         this.qaLogService = qaLogService;
+        this.accessControlService = accessControlService;
     }
 
     @Operation(summary = "rag post", description = "Rag对话接口POST版本，支持 sources 限定检索范围与自动路由，SSE 输出 meta + message")
@@ -142,6 +146,16 @@ public class AiRagController {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "缺少问答记录 ID");
         }
         try {
+            Long currentId = BaseContext.getCurrentId();
+            var existing = qaLogService.findById(request.getId());
+            if (existing == null) {
+                return ResultUtils.error(ErrorCode.NOT_FOUND_ERROR, "问答记录不存在");
+            }
+            if (currentId != null && existing.getUserId() != null
+                    && !currentId.equals(existing.getUserId())
+                    && !accessControlService.isAdmin(currentId)) {
+                return ResultUtils.error(ErrorCode.NO_AUTH_ERROR, "无权评价他人的回答");
+            }
             boolean ok = qaLogService.feedback(request.getId(), request.getRating(), request.getNote());
             if (!ok) {
                 return ResultUtils.error(ErrorCode.NOT_FOUND_ERROR, "问答记录不存在");

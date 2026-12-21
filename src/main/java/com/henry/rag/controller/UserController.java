@@ -5,8 +5,10 @@ import com.henry.rag.common.BaseResponse;
 import com.henry.rag.access.AccessControlService;
 import com.henry.rag.access.AuditService;
 import com.henry.rag.annotation.AdminOnly;
+import com.henry.rag.common.ErrorCode;
 import com.henry.rag.common.PageResult;
 import com.henry.rag.common.ResultUtils;
+import com.henry.rag.context.BaseContext;
 import com.henry.rag.constant.JwtClaimsConstant;
 import com.henry.rag.entity.User;
 import com.henry.rag.pojo.dto.PasswordDTO;
@@ -56,17 +58,40 @@ public class UserController {
     @PostMapping("/updatePassword")
     @Operation(summary = "updatePassword",description = "修改密码")
     public BaseResponse updatePassword(@RequestBody PasswordDTO passwordDTO) {
-        log.info("修改密码：{}", passwordDTO.toString());
+        if (passwordDTO == null || passwordDTO.getNewPassword() == null || passwordDTO.getConfirmPassword() == null) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "参数不能为空");
+        }
         if (!passwordDTO.getNewPassword().equals(passwordDTO.getConfirmPassword())) {
-            return ResultUtils.error("新密码与确认密码不一致");
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "新密码与确认密码不一致");
         }
-        User user = userService.getById(passwordDTO.getId());
-        String s = DigestUtils.md5DigestAsHex(passwordDTO.getOldPassword().getBytes());
+        if (passwordDTO.getNewPassword().length() < 6) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "新密码长度不能少于6位");
+        }
+        Long currentId = BaseContext.getCurrentId();
+        if (currentId == null) {
+            return ResultUtils.error(ErrorCode.NOT_LOGIN_ERROR);
+        }
+        Long targetId = passwordDTO.getId() == null ? currentId : passwordDTO.getId().longValue();
+        if (!currentId.equals(targetId) && !accessControlService.isAdmin(currentId)) {
+            auditService.deny(currentId, "PASSWORD_CHANGE", "USER", String.valueOf(targetId), "越权修改他人密码");
+            return ResultUtils.error(ErrorCode.NO_AUTH_ERROR, "无权修改他人密码");
+        }
+        log.info("修改密码：当前用户 {} 目标用户 {}", currentId, targetId);
+        User user = userService.getById(targetId);
+        if (user == null) {
+            return ResultUtils.error(ErrorCode.NOT_FOUND_ERROR, "用户不存在");
+        }
+        String oldPassword = passwordDTO.getOldPassword() == null ? "" : passwordDTO.getOldPassword();
+        String s = DigestUtils.md5DigestAsHex(oldPassword.getBytes());
         if (!user.getPassword().equals(s)) {
-            return ResultUtils.error("旧密码错误");
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "旧密码错误");
         }
-        user.setPassword(DigestUtils.md5DigestAsHex(passwordDTO.getNewPassword().getBytes()));
-        userService.updateById(user);
+        User update = new User();
+        update.setId(user.getId());
+        update.setPassword(DigestUtils.md5DigestAsHex(passwordDTO.getNewPassword().getBytes()));
+        userService.updateById(update);
+        auditService.allow(currentId, "PASSWORD_CHANGE", "USER", String.valueOf(targetId),
+                currentId.equals(targetId) ? "修改本人密码" : "管理员重置他人密码");
         return ResultUtils.success("修改密码成功");
     }
 
@@ -77,7 +102,11 @@ public class UserController {
     @PostMapping("/register")
     @Operation(summary = "register",description = "注册")
     public BaseResponse register(@RequestBody User user) {
-        log.info("注册：{}", user.toString());
+        log.info("注册用户：{}", user == null ? null : user.getUserName());
+        if (user == null || user.getUserName() == null || user.getUserName().isBlank()
+                || user.getPassword() == null || user.getPassword().length() < 6) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "用户名不能为空且密码长度不能少于6位");
+        }
 
         if (userService.getByUsername(user.getUserName())) {
             return ResultUtils.error("用户名已存在");
@@ -96,9 +125,12 @@ public class UserController {
      */
     @PostMapping("/login")
     @Operation(summary = "login",description = "登录")
-    public BaseResponse login(@RequestParam(value = "userName", defaultValue = "admin") String userName,
-                                               @RequestParam(value = "password", defaultValue = "123456") String password) throws AccountLockedException, AccountNotFoundException {
-        log.info("登录：{}", userName+":"+password);
+    public BaseResponse login(@RequestParam(value = "userName") String userName,
+                                               @RequestParam(value = "password") String password) throws AccountLockedException, AccountNotFoundException {
+        if (userName == null || userName.isBlank() || password == null || password.isBlank()) {
+            return ResultUtils.error(ErrorCode.PARAMS_ERROR, "用户名和密码不能为空");
+        }
+        log.info("登录：{}", userName);
 
         User user = userService.login(userName, password);
 

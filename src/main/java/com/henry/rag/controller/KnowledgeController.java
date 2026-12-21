@@ -59,6 +59,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -661,14 +662,24 @@ public class KnowledgeController {
         }
     }
 
-    @Operation(summary = "listLifecycleNotices", description = "查询资料生命周期提醒，status 默认 PENDING，可传 ALL / DONE / CLOSED")
+    @Operation(summary = "listLifecycleNotices", description = "查询资料生命周期提醒，status 默认 PENDING，可传 ALL / DONE / CLOSED；非管理员仅返回授权范围内资料的提醒")
     @GetMapping("/lifecycle/notices")
     public BaseResponse<List<LifecycleNotice>> listLifecycleNotices(@RequestParam(required = false) String status) {
-        return ResultUtils.success(kbLifecycleService.listNotices(status));
+        List<LifecycleNotice> notices = kbLifecycleService.listNotices(status);
+        var scope = accessControlService.resolve(BaseContext.getCurrentId());
+        if (!scope.admin()) {
+            Set<String> allowed = scope.docKeys();
+            notices = notices.stream()
+                    .filter(n -> n.getFileName() != null
+                            && (allowed.contains(n.getFileName()) || allowed.contains(DocVersioning.docKey(n.getFileName()))))
+                    .toList();
+        }
+        return ResultUtils.success(notices);
     }
 
     @Operation(summary = "scanLifecycle", description = "手动触发资料生命周期扫描（自动过期 + 临期提醒），与每日定时任务逻辑一致")
     @PostMapping("/lifecycle/scan")
+    @com.henry.rag.annotation.AdminOnly
     public BaseResponse<LifecycleScanVO> scanLifecycle() {
         return ResultUtils.success(kbLifecycleService.scan());
     }

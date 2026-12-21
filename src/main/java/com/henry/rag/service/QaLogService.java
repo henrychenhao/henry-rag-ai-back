@@ -140,6 +140,10 @@ public class QaLogService {
         return true;
     }
 
+    public QaLog findById(Long id) {
+        return id == null ? null : qaLogMapper.selectById(id);
+    }
+
     public List<QaLog> listSince(Date from) {
         LambdaQueryWrapper<QaLog> wrapper = new LambdaQueryWrapper<>();
         if (from != null) {
