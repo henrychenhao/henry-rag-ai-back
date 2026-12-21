@@ -55,8 +55,33 @@ class DocumentRerankerTest {
 
         server.verify();
         assertEquals(List.of("d3", "d1"), result.stream().map(Document::getId).toList());
-        // 返回给下游的仍是原始分片（保留 metadata 与向量分数）
+        // 返回给下游的仍是原始分片（保留 metadata 与向量分数），并带上精排分数供后置过滤使用
         assertEquals("d3.txt", result.get(0).getMetadata().get("fileName"));
+        assertEquals(0.82, (Double) result.get(0).getMetadata().get(DocumentReranker.METADATA_RERANK_SCORE));
+        assertEquals(0.41, (Double) result.get(1).getMetadata().get(DocumentReranker.METADATA_RERANK_SCORE));
+    }
+
+    @Test
+    void ignoresCandidatesBeyondMaxCandidateLimit() {
+        RestClient.Builder builder = mockBuilder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(URL)).andRespond(withSuccess("""
+                {"output":{"results":[
+                  {"index":0,"relevance_score":0.5},
+                  {"index":30,"relevance_score":0.99}
+                ]}}
+                """, MediaType.APPLICATION_JSON));
+        DocumentReranker reranker = reranker(builder, true, 5, 0.05);
+        List<Document> docs = new java.util.ArrayList<>();
+        for (int i = 0; i < 35; i++) {
+            docs.add(doc("d" + i, "分片" + i));
+        }
+
+        List<Document> result = reranker.rerank("问题", docs);
+
+        server.verify();
+        // 只送前 30 条精排，index=30 属于未送出的候选，应被忽略
+        assertEquals(List.of("d0"), result.stream().map(Document::getId).toList());
     }
 
     @Test

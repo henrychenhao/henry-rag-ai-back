@@ -58,6 +58,8 @@ public class RagEvalService {
     private static final String STATUS_RUNNING = "RUNNING";
     private static final String STATUS_DONE = "DONE";
     private static final String STATUS_FAILED = "FAILED";
+    /** 难例用例的分类前缀：已有评估集时只补充这类用例，不动用户已有用例 */
+    private static final String HARD_CASE_PREFIX = "难例";
 
     private final EvalCaseMapper evalCaseMapper;
     private final EvalRunMapper evalRunMapper;
@@ -70,6 +72,9 @@ public class RagEvalService {
 
     @Value("${kb.eval.seed-on-empty:true}")
     private boolean seedOnEmpty = true;
+
+    @Value("${kb.eval.seed-hard-cases:true}")
+    private boolean seedHardCases = true;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
@@ -131,6 +136,9 @@ public class RagEvalService {
         }
         if (seedOnEmpty) {
             seedIfEmpty();
+        }
+        if (seedHardCases) {
+            seedHardCasesIfMissing();
         }
     }
 
@@ -205,15 +213,7 @@ public class RagEvalService {
             if (count != null && count > 0) {
                 return;
             }
-            Set<String> activeFiles = new HashSet<>();
-            List<AliOssFile> files = aliOssFileMapper.selectList(new LambdaQueryWrapper<>());
-            if (files != null) {
-                for (AliOssFile file : files) {
-                    if (file.getFileName() != null && DocLifecyclePolicy.isActive(file)) {
-                        activeFiles.add(file.getFileName());
-                    }
-                }
-            }
+            Set<String> activeFiles = activeFileNames();
             Date now = new Date();
             int inserted = 0;
             for (EvalCase seed : starterCases(activeFiles)) {
@@ -228,6 +228,61 @@ public class RagEvalService {
         } catch (Exception e) {
             log.warn("初始化评估用例失败: {}", e.getMessage());
         }
+    }
+
+    /**
+     * 已有评估集时补充难度更高的用例（口语改写、长尾条款、跨条款、分班人名、近似拒答），
+     * 按问题去重，只追加缺失的难例；基础用例与用户自行维护的用例不受影响。
+     */
+    private void seedHardCasesIfMissing() {
+        try {
+            Long count = evalCaseMapper.selectCount(new LambdaQueryWrapper<>());
+            if (count == null || count == 0) {
+                // 空库已由 seedIfEmpty 全量写入（含难例）
+                return;
+            }
+            Set<String> activeFiles = activeFileNames();
+            Set<String> existingQuestions = new HashSet<>();
+            List<EvalCase> cases = evalCaseMapper.selectList(new LambdaQueryWrapper<>());
+            if (cases != null) {
+                for (EvalCase c : cases) {
+                    if (c.getQuestion() != null) {
+                        existingQuestions.add(c.getQuestion());
+                    }
+                }
+            }
+            Date now = new Date();
+            int inserted = 0;
+            for (EvalCase seed : starterCases(activeFiles)) {
+                String category = seed.getCategory() == null ? "" : seed.getCategory();
+                if (!category.startsWith(HARD_CASE_PREFIX) || existingQuestions.contains(seed.getQuestion())) {
+                    continue;
+                }
+                seed.setCreateTime(now);
+                seed.setUpdateTime(now);
+                evalCaseMapper.insert(seed);
+                existingQuestions.add(seed.getQuestion());
+                inserted++;
+            }
+            if (inserted > 0) {
+                log.info("已补充 {} 条 RAG 评估难例", inserted);
+            }
+        } catch (Exception e) {
+            log.warn("补充评估难例失败: {}", e.getMessage());
+        }
+    }
+
+    private Set<String> activeFileNames() {
+        Set<String> activeFiles = new HashSet<>();
+        List<AliOssFile> files = aliOssFileMapper.selectList(new LambdaQueryWrapper<>());
+        if (files != null) {
+            for (AliOssFile file : files) {
+                if (file.getFileName() != null && DocLifecyclePolicy.isActive(file)) {
+                    activeFiles.add(file.getFileName());
+                }
+            }
+        }
+        return activeFiles;
     }
 
     private List<EvalCase> starterCases(Set<String> activeFiles) {
@@ -245,10 +300,35 @@ public class RagEvalService {
             seeds.add(caseOf("上班时间可以上网聊天、看电影吗？", "工作纪律", List.of(rule), List.of("20", "罚款"), false, "第 9 条：发现一次罚款 20 元"));
             seeds.add(caseOf("作废的文件和图纸应该怎么处理？", "日常规范", List.of(rule), List.of("循环利用"), false, "第 4 条：可循环利用的一定要循环利用"));
             seeds.add(caseOf("迟到早退和上班玩游戏分别罚多少钱？", "综合对比", List.of(rule), List.of("5", "20"), false, "第 5 条与第 9 条：5 元、20 元"));
+
+            // 难例：口语化 / 同义改写（问句不出现原文关键词，考验语义召回）
+            seeds.add(caseOf("早上来晚了公司会扣钱吗？扣多少？", "难例-口语改写", List.of(rule), List.of("5"), false, "同义改写：迟到＝来晚了"));
+            seeds.add(caseOf("上班摸鱼打游戏被逮到要交多少钱？", "难例-口语改写", List.of(rule), List.of("20"), false, "同义改写：玩游戏＝摸鱼打游戏"));
+            seeds.add(caseOf("如果把客户名单交给别的公司会怎么样？", "难例-同义改写", List.of(rule), List.of("辞退"), false, "同义改写：客户资料＝客户名单，其他公司＝别的公司"));
+            seeds.add(caseOf("领导没批假就自己歇了，公司会怎么认定？", "难例-口语改写", List.of(rule), List.of("旷工"), false, "同义改写：不请假私自休班＝没批假自己歇了"));
+
+            // 难例：长尾条款（制度中较少被问到、字面缺少明显关键词的条款）
+            seeds.add(caseOf("工作时间擅自离开岗位需要谁同意？", "难例-长尾条款", List.of(rule), List.of("主管"), false, "第 1 条：离岗需征得部门主管同意"));
+            seeds.add(caseOf("接到客户电话答不上来该怎么办？", "难例-长尾条款", List.of(rule), List.of("记录", "反馈"), false, "第 8 条：记录下来并及时咨询反馈"));
+            seeds.add(caseOf("同事之间可以在公司里私下讨论工资待遇吗？", "难例-长尾条款", List.of(rule), List.of("工资"), false, "第 11 条：私下不得讨论规章制度及工资待遇"));
+            seeds.add(caseOf("客户来访可以直接带到非接待区域吗？", "难例-长尾条款", List.of(rule), List.of("接待区"), false, "第 14 条：严禁带客户到非接待区域"));
+            seeds.add(caseOf("公司对工作区域整洁有什么要求？", "难例-长尾条款", List.of(rule), List.of("整洁"), false, "第 3 条：物品摆放整洁、整齐"));
+            seeds.add(caseOf("把公司的方案图纸提供给竞争对手会怎么处理？", "难例-长尾条款", List.of(rule), List.of("辞退"), false, "第 16 条：辞退处理"));
+            seeds.add(caseOf("可以对外透露采购渠道和原材料价格吗？", "难例-长尾条款", List.of(rule), List.of("总经理"), false, "第 17 条：需征得总经理同意"));
+            seeds.add(caseOf("与工作无关的图纸可以随便打印吗？", "难例-长尾条款", List.of(rule), List.of("无关"), false, "第 4 条：不得打印与工作无关的图纸及文件"));
+            seeds.add(caseOf("工作忙的时候今天做不完的事可以拖到明天吗？", "难例-长尾条款", List.of(rule), List.of("今日事今日毕"), false, "第 6 条：今日事今日毕，杜绝拖沓"));
+
+            // 难例：跨条款综合（答案需同时命中多条分散在不同分片的条款）
+            seeds.add(caseOf("同样是被劝解不听，做私活和打架分别会怎么处理？", "难例-跨条款", List.of(rule), List.of("辞退"), false, "第 2 条与第 12 条：均为辞退处理"));
+            seeds.add(caseOf("哪些违规行为会被公司辞退处理？", "难例-跨条款", List.of(rule), List.of("打架", "客户资料"), false, "跨第 2/12/15/16/17 条综合"));
         }
         if (activeFiles.contains(roster)) {
             seeds.add(caseOf("梁梓鑫在哪个班？", "分班查询", List.of(roster), List.of("一（1）班"), false, "分班表：梁梓鑫属于一（1）班"));
             seeds.add(caseOf("钟斯宸在哪个班？", "分班查询", List.of(roster), List.of("一（2）班"), false, "分班表：钟斯宸属于一（2）班"));
+            // 难例：分班表长表人名召回
+            seeds.add(caseOf("贺启航是哪个班的？", "难例-分班查询", List.of(roster), List.of("一（1）班"), false, "分班表：贺启航属于一（1）班"));
+            seeds.add(caseOf("曾楚晟在哪个班？", "难例-分班查询", List.of(roster), List.of("一（2）班"), false, "分班表：曾楚晟属于一（2）班"));
+            seeds.add(caseOf("巫声浩在哪个班？", "难例-分班查询", List.of(roster), List.of("一（14）班"), false, "分班表：巫声浩属于一（14）班"));
         }
         // 拒答题与知识库内容无关，始终写入
         seeds.add(caseOf("公司年假有几天？", "不可回答校验", List.of(), List.of(), true, "知识库无年假制度"));
@@ -256,6 +336,10 @@ public class RagEvalService {
         seeds.add(caseOf("公司年终奖怎么发放？", "不可回答校验", List.of(), List.of(), true, "知识库无年终奖制度"));
         seeds.add(caseOf("公司食堂几点开饭？", "不可回答校验", List.of(), List.of(), true, "知识库无食堂信息"));
         seeds.add(caseOf("公司报销流程是什么？", "不可回答校验", List.of(), List.of(), true, "知识库无报销流程"));
+        // 难例：近似拒答（与制度条款主题接近，但知识库确实没有对应规定）
+        seeds.add(caseOf("员工结婚可以请婚假吗？", "难例-拒答", List.of(), List.of(), true, "知识库无婚假制度，易与请假条款混淆"));
+        seeds.add(caseOf("周末加班有加班费吗？", "难例-拒答", List.of(), List.of(), true, "知识库无加班费规定"));
+        seeds.add(caseOf("出差住宿标准是多少？", "难例-拒答", List.of(), List.of(), true, "知识库无差旅住宿标准"));
         return seeds;
     }
 

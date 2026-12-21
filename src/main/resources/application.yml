@@ -87,8 +87,8 @@ kb:
     rerank:
       enabled: true
       model: gte-rerank-v2
-      # 精排后最多保留的分片数
-      top-n: 6
+      # 精排后最多保留的分片数（召回扩大后由精排决定保留哪些）
+      top-n: 10
       # 低于该精排分数的分片直接丢弃，避免无关片段进入上下文
       min-score: 0.05
       # 精排接口超时（毫秒），超时即降级不影响回答
@@ -99,7 +99,7 @@ kb:
     hybrid:
       enabled: true
       # 关键词召回保留的分片数
-      keyword-top-k: 8
+      keyword-top-k: 15
       # 查询词项命中比例下限（命中词项数 / 查询词项总数），低于该值视为与知识库无关
       min-coverage: 0.5
       # RRF 融合常数
@@ -119,6 +119,8 @@ kb:
     case-timeout-seconds: 120
     # 评估集为空时自动写入与当前知识库匹配的初始用例
     seed-on-empty: true
+    # 已有评估集时自动补充缺失的难例用例（按问题去重，不覆盖已有用例）
+    seed-hard-cases: true
     # 记录线上问答日志（kb_qa_log），用于统计无引用率 / 校验告警率 / 拒答率 / 点赞率
     online-logging-enabled: true
 

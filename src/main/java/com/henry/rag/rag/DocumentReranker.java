@@ -32,6 +32,11 @@ import java.util.Map;
 @Component
 public class DocumentReranker {
 
+    /** 单次送入精排的候选上限，避免扩大召回后一次请求携带过多分片导致超时 */
+    static final int MAX_CANDIDATES = 30;
+    /** 回写精排分数的 metadata 键，供过滤阶段按精排相关性裁剪 */
+    public static final String METADATA_RERANK_SCORE = "rerankScore";
+
     private static final String RERANK_PATH = "/api/v1/services/rerank/text-rerank/text-rerank";
     /** 单个文档送去精排时的最大字符数，避免超长分片拖慢接口或触发长度限制 */
     private static final int MAX_DOC_TEXT_CHARS = 3000;
@@ -78,8 +83,11 @@ public class DocumentReranker {
     /**
      * 对候选分片按问题相关性精排。
      *
+     * <p>返回的分片会带上 {@value #METADATA_RERANK_SCORE} 元数据，下游可据此做相关性裁剪；
+     * 未启用、失败或超时时原样返回输入列表（不带精排分数），由调用方回退到向量分过滤。</p>
+     *
      * @param query 用户问题
-     * @param docs  已通过相关性过滤的候选分片
+     * @param docs  待精排的候选分片（允许包含向量与关键词两路召回结果）
      * @return 精排后的分片列表（顺序即精排相关性，可能为空表示全部低于阈值），失败时返回原列表
      */
     public List<Document> rerank(String query, List<Document> docs) {
@@ -89,15 +97,20 @@ public class DocumentReranker {
         if (!enabled || apiKey.isBlank() || query == null || query.isBlank()) {
             return docs;
         }
-        int limit = Math.max(1, Math.min(topN, docs.size()));
+        List<Document> candidates = docs;
+        if (candidates.size() > MAX_CANDIDATES) {
+            log.debug("精排候选 {} 条，仅取前 {} 条送入精排", candidates.size(), MAX_CANDIDATES);
+            candidates = candidates.subList(0, MAX_CANDIDATES);
+        }
+        int limit = Math.max(1, Math.min(topN, candidates.size()));
         try {
             Map<String, Object> parameters = new LinkedHashMap<>();
             parameters.put("return_documents", false);
             parameters.put("top_n", limit);
             Map<String, Object> input = new LinkedHashMap<>();
             input.put("query", truncate(query, MAX_QUERY_CHARS));
-            List<String> inputs = new ArrayList<>(docs.size());
-            for (Document doc : docs) {
+            List<String> inputs = new ArrayList<>(candidates.size());
+            for (Document doc : candidates) {
                 inputs.add(truncate(doc.getText(), MAX_DOC_TEXT_CHARS));
             }
             input.put("documents", inputs);
@@ -114,15 +127,15 @@ public class DocumentReranker {
                     .retrieve()
                     .body(String.class);
             if (raw == null || raw.isBlank()) {
-                log.warn("Rerank 返回空响应，降级为原向量排序（候选 {} 条）", docs.size());
-                return docs;
+                log.warn("Rerank 返回空响应，降级为原候选排序（候选 {} 条）", candidates.size());
+                return candidates;
             }
             JSONObject resp = JSON.parseObject(raw);
             JSONObject output = resp == null ? null : resp.getJSONObject("output");
             JSONArray results = output == null ? null : output.getJSONArray("results");
             if (results == null || results.isEmpty()) {
-                log.warn("Rerank 返回空结果，降级为原向量排序（候选 {} 条）", docs.size());
-                return docs;
+                log.warn("Rerank 返回空结果，降级为原候选排序（候选 {} 条）", candidates.size());
+                return candidates;
             }
             List<Hit> hits = new ArrayList<>(results.size());
             for (int i = 0; i < results.size(); i++) {
@@ -132,7 +145,7 @@ public class DocumentReranker {
                 }
                 Integer index = item.getInteger("index");
                 Double score = item.getDouble("relevance_score");
-                if (index == null || score == null || index < 0 || index >= docs.size()) {
+                if (index == null || score == null || index < 0 || index >= candidates.size()) {
                     continue;
                 }
                 hits.add(new Hit(index, score));
@@ -147,16 +160,31 @@ public class DocumentReranker {
                 if (hit.score() < minScore) {
                     continue;
                 }
-                reranked.add(docs.get(hit.index()));
+                reranked.add(withRerankScore(candidates.get(hit.index()), hit.score()));
             }
             log.debug("Rerank 完成：候选 {} 条，保留 {} 条（topN={}，minScore={}，scores={}）",
-                    docs.size(), reranked.size(), limit, minScore,
+                    candidates.size(), reranked.size(), limit, minScore,
                     hits.stream().map(h -> String.format("%.3f", h.score())).toList());
             return reranked;
         } catch (Exception e) {
-            log.warn("Rerank 调用失败，降级为原向量排序: {}", e.getMessage());
-            return docs;
+            log.warn("Rerank 调用失败，降级为原候选排序: {}", e.getMessage());
+            return candidates;
         }
+    }
+
+    /**
+     * 复制分片并写入精排分数元数据（不覆盖原有的向量分数与其它元数据）。
+     */
+    private static Document withRerankScore(Document doc, double score) {
+        Map<String, Object> metadata = doc.getMetadata() == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(doc.getMetadata());
+        metadata.put(METADATA_RERANK_SCORE, score);
+        return Document.builder()
+                .id(doc.getId())
+                .text(doc.getText())
+                .metadata(metadata)
+                .score(doc.getScore())
+                .build();
     }
 
     private static String truncate(String text, int max) {

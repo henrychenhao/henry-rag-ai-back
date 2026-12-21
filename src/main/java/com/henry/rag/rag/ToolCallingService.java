@@ -64,7 +64,7 @@ public class ToolCallingService {
     /** 单次请求最多执行的工具调用次数，防止模型循环调用 */
     private static final int MAX_TOTAL_TOOL_CALLS = 4;
 
-    private static final int SEARCH_TOP_K = 10;
+    private static final int SEARCH_TOP_K = 20;
     private static final double SEARCH_THRESHOLD = 0.1;
     private static final int SEARCH_CHUNK_MAX_CHARS = 1200;
     private static final int SEARCH_CONTEXT_MAX_CHARS = 6000;
@@ -307,9 +307,9 @@ public class ToolCallingService {
             // 限定范围内相似度阈值可能过高，放宽阈值再试一次
             docs = docLifecycleGuard.keepActive(doSearch(query, filter, 0.0));
         }
-        // 与向量问答一致：过滤低相关长尾分片，补充 BM25 关键词召回并按 RRF 融合，再按问题相关性精排
-        List<Document> filtered = RelevanceFilter.filter(dedupe(docs));
-        return documentReranker.rerank(query, hybridRetriever.merge(query, scopeFiles, filtered));
+        // 与向量问答一致：召回候选全部进入混合融合与精排，精排后再按精排分数裁剪
+        List<Document> merged = hybridRetriever.merge(query, scopeFiles, dedupe(docs));
+        return RelevanceFilter.filterAfterRerank(documentReranker.rerank(query, merged));
     }
 
     private List<Document> doSearch(String query, String filter, double threshold) {

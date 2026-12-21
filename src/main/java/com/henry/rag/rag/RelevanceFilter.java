@@ -28,7 +28,71 @@ public final class RelevanceFilter {
     /** 单次检索最多保留的相关分片数 */
     public static final int MAX_RESULTS = 8;
 
+    /**
+     * 精排后的相对相关度系数：精排分（交叉编码器打分）与向量分尺度不同，
+     * 不再套用向量分的绝对下限，只保留不低于本轮最高精排分该比例的分片。
+     */
+    public static final double RERANK_RELATIVE_RATIO = 0.5;
+    /** 精排后最多保留的分片数（与精排 top-n 对齐） */
+    public static final int RERANK_MAX_RESULTS = 10;
+
     private RelevanceFilter() {
+    }
+
+    /**
+     * 精排后的相关性裁剪：优先按精排分数（metadata 中的 rerankScore）做相对阈值过滤，
+     * 精排未生效（无精排分数，例如关闭或降级）时回退到向量分过滤 {@link #filter(List)}。
+     */
+    public static List<Document> filterAfterRerank(List<Document> docs) {
+        if (docs == null || docs.isEmpty()) {
+            return new ArrayList<>();
+        }
+        boolean hasRerankScore = false;
+        for (Document doc : docs) {
+            if (rerankScore(doc) != null) {
+                hasRerankScore = true;
+                break;
+            }
+        }
+        if (!hasRerankScore) {
+            return filter(docs);
+        }
+        List<Document> candidates = new ArrayList<>();
+        double topScore = 0;
+        for (Document doc : docs) {
+            if (doc == null || doc.getText() == null || doc.getText().isBlank()) {
+                continue;
+            }
+            candidates.add(doc);
+            Double score = rerankScore(doc);
+            if (score != null && score > topScore) {
+                topScore = score;
+            }
+        }
+        if (candidates.isEmpty()) {
+            return candidates;
+        }
+        double cutoff = topScore * RERANK_RELATIVE_RATIO;
+        List<Document> kept = new ArrayList<>();
+        for (Document doc : candidates) {
+            Double score = rerankScore(doc);
+            if (score != null && score < cutoff) {
+                continue;
+            }
+            kept.add(doc);
+            if (kept.size() >= RERANK_MAX_RESULTS) {
+                break;
+            }
+        }
+        return kept;
+    }
+
+    private static Double rerankScore(Document doc) {
+        if (doc == null || doc.getMetadata() == null) {
+            return null;
+        }
+        Object value = doc.getMetadata().get(DocumentReranker.METADATA_RERANK_SCORE);
+        return value instanceof Number n ? n.doubleValue() : null;
     }
 
     public static List<Document> filter(List<Document> docs) {

@@ -60,7 +60,8 @@ import java.util.concurrent.TimeUnit;
 @Service
 public class RagOrchestrator {
 
-    private static final int VECTOR_TOP_K = 20;
+    /** 向量召回候选数：先多召回交给混合融合与精排筛选，不在召回阶段提前砍候选 */
+    private static final int VECTOR_TOP_K = 50;
     private static final double VECTOR_THRESHOLD = 0.1;
 
     private static final int MAX_MAP_CHUNKS = 120;
@@ -317,11 +318,13 @@ public class RagOrchestrator {
             // 相似度阈值可能导致范围内召回为空，放宽阈值再试一次
             docs = docLifecycleGuard.keepActive(searchVector(question, filter, VECTOR_TOP_K, 0.0));
         }
-        // 过滤低相关长尾分片：避免无关文档（如问考勤却召回分班表）混入上下文与来源列表；
-        // 再补充 BM25 关键词召回并按 RRF 融合，最后用精排模型按问题相关性重排并丢弃低分片段
-        List<Document> filtered = RelevanceFilter.filter(docs == null ? List.of() : docs);
-        List<Document> candidates = hybridRetriever.merge(question, scopeFiles, filtered);
-        return documentReranker.rerank(question, candidates);
+        // 召回阶段不做相关性裁剪：向量候选与 BM25 关键词候选全部进入 RRF 融合，
+        // 再由精排模型按问题相关性重排，精排之后才按精排分数做相对阈值裁剪。
+        // 这样避免低向量分但字面精确命中的分片在精排前就被误杀。
+        List<Document> candidates = hybridRetriever.merge(question, scopeFiles,
+                docs == null ? List.of() : docs);
+        List<Document> reranked = documentReranker.rerank(question, candidates);
+        return RelevanceFilter.filterAfterRerank(reranked);
     }
 
     private List<Document> searchVector(String query, String filter, int topK, double threshold) {
