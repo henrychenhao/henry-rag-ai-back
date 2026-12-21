@@ -1,9 +1,12 @@
 package com.henry.rag.rag;
 
+import com.henry.rag.access.AccessControlService;
+import com.henry.rag.access.AccessScope;
 import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.mapper.AliOssFileMapper;
 import com.henry.rag.structured.StructuredDataService;
 import com.henry.rag.structured.StructuredTableMeta;
+import com.henry.rag.utils.DocVersioning;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -77,10 +80,37 @@ public class QueryRouter {
      * @param requestedSources 前端勾选的文档（文件名或 ID）
      */
     public RouteDecision route(String question, List<String> requestedSources) {
+        return route(question, requestedSources, AccessScope.systemAdmin());
+    }
+
+    /**
+     * 路由入口（带访问范围）：只允许在当前用户已授权的文档范围内选择 / 自动定位 / 检索。
+     *
+     * @param question         用户问题
+     * @param requestedSources 前端勾选的文档（文件名或 ID）
+     * @param accessScope      当前用户的有效访问范围（超出范围的勾选视为无权访问）
+     */
+    public RouteDecision route(String question, List<String> requestedSources, AccessScope accessScope) {
         String q = question == null ? "" : question.strip();
+        AccessScope scope = accessScope == null ? AccessScope.systemAdmin() : accessScope;
+        if (!scope.admin() && scope.docKeys().isEmpty()) {
+            return RouteDecision.builder()
+                    .mode(RagMode.SCOPED_VECTOR)
+                    .scopeFiles(List.of())
+                    .scopeDocKeys(Set.of())
+                    .scopeSource("selected")
+                    .scopeUnavailable(true)
+                    .reason("当前账号暂无可访问的知识库资料，请联系管理员分配资料权限")
+                    .build();
+        }
         List<AliOssFile> files = aliOssFileMapper.selectList(null);
         if (files == null) {
             files = List.of();
+        }
+        if (!scope.admin()) {
+            files = files.stream()
+                    .filter(f -> scope.canAccess(AccessControlService.docKeyOf(f)))
+                    .toList();
         }
         Map<String, String> idToName = new LinkedHashMap<>();
         List<String> allNames = new ArrayList<>();
@@ -117,9 +147,10 @@ public class QueryRouter {
                 return RouteDecision.builder()
                         .mode(RagMode.SCOPED_VECTOR)
                         .scopeFiles(List.of())
+                        .scopeDocKeys(Set.of())
                         .scopeSource("selected")
                         .scopeUnavailable(true)
-                        .reason("所选文档不存在或已被删除，请刷新文档列表后重试")
+                        .reason("所选文档不存在或无权访问，请刷新文档列表后重试")
                         .build();
             }
         } else {
@@ -132,9 +163,10 @@ public class QueryRouter {
         }
 
         String scopeNote = scopeNote(scopeSource, scopeFiles);
+        Set<String> scopeDocKeys = resolveScopeDocKeys(scopeFiles, scope);
 
         // 3. 结构化查询（Text-to-SQL）
-        List<StructuredTableMeta> scopeTables = structuredDataService.listTables(scopeFiles);
+        List<StructuredTableMeta> scopeTables = filterTables(structuredDataService.listTables(scopeFiles), scopeDocKeys);
         if (isStructuredIntent(q) && !scopeTables.isEmpty()) {
             String tableNames = scopeTables.stream().map(StructuredTableMeta::getDisplayName).distinct()
                     .reduce((a, b) -> a + "、" + b).orElse("结构化表");
@@ -143,6 +175,7 @@ public class QueryRouter {
             return RouteDecision.builder()
                     .mode(RagMode.STRUCTURED_SQL)
                     .scopeFiles(scopeFiles)
+                    .scopeDocKeys(scopeDocKeys)
                     .scopeSource(scopeSource)
                     .structuredTables(scopeTables)
                     .reason(reason)
@@ -156,6 +189,7 @@ public class QueryRouter {
             return RouteDecision.builder()
                     .mode(RagMode.MAP_REDUCE)
                     .scopeFiles(scopeFiles)
+                    .scopeDocKeys(scopeDocKeys)
                     .scopeSource(scopeSource)
                     .reason(reason)
                     .build();
@@ -171,6 +205,7 @@ public class QueryRouter {
                 return RouteDecision.builder()
                         .mode(RagMode.TOOL_CALLING)
                         .scopeFiles(scopeFiles)
+                        .scopeDocKeys(scopeDocKeys)
                         .scopeSource(scopeSource)
                         .structuredTables(scopeTables)
                         .reason(reason)
@@ -185,9 +220,54 @@ public class QueryRouter {
         return RouteDecision.builder()
                 .mode(mode)
                 .scopeFiles(scopeFiles)
+                .scopeDocKeys(scopeDocKeys)
                 .scopeSource(scopeSource)
                 .reason(reason)
                 .build();
+    }
+
+    /**
+     * 计算实际生效的 doc_key 范围：显式勾选 / 自动定位的文档优先；
+     * 未限定范围时，管理员不限制（null），普通用户收敛为自己被授权的文档集合。
+     */
+    static Set<String> resolveScopeDocKeys(List<String> scopeFiles, AccessScope accessScope) {
+        if (scopeFiles != null && !scopeFiles.isEmpty()) {
+            Set<String> keys = new LinkedHashSet<>();
+            for (String name : scopeFiles) {
+                String key = DocVersioning.docKey(name);
+                if (key == null) {
+                    continue;
+                }
+                if (accessScope.admin() || accessScope.docKeys().contains(key)) {
+                    keys.add(key);
+                }
+            }
+            return keys;
+        }
+        return accessScope.admin() ? null : accessScope.docKeys();
+    }
+
+    /**
+     * 结构化表同样按授权范围过滤：表归属文件对应的 doc_key 必须在生效范围内。
+     */
+    public static List<StructuredTableMeta> filterTables(List<StructuredTableMeta> tables, Set<String> scopeDocKeys) {
+        if (tables == null || tables.isEmpty()) {
+            return List.of();
+        }
+        if (scopeDocKeys == null) {
+            return tables;
+        }
+        List<StructuredTableMeta> filtered = new ArrayList<>();
+        for (StructuredTableMeta table : tables) {
+            if (table == null) {
+                continue;
+            }
+            String key = DocVersioning.docKey(table.getFileName());
+            if (key != null && scopeDocKeys.contains(key)) {
+                filtered.add(table);
+            }
+        }
+        return filtered;
     }
 
     private static String scopeNote(String scopeSource, List<String> scopeFiles) {

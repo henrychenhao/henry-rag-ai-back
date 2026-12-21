@@ -6,6 +6,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.mapper.AliOssFileMapper;
 import com.henry.rag.utils.DocLifecyclePolicy;
+import com.henry.rag.utils.DocVersioning;
 import io.milvus.client.MilvusServiceClient;
 import io.milvus.grpc.FieldData;
 import io.milvus.grpc.QueryResults;
@@ -109,10 +110,14 @@ public class KeywordRetriever {
 
     /**
      * 关键词召回：返回携带 retrievalSource=keyword 与 bm25Score 的分片副本。
-     * 范围过滤下推到 Milvus 标量过滤（source in [...]），保证与向量检索的范围一致。
+     * 访问授权 / 文档范围过滤下推到 Milvus 标量过滤（doc_key in [...]），与向量检索的范围一致；
+     * scopeDocKeys 为 null 表示不限制范围，为空集合表示无任何授权文档（直接返回空）。
      */
-    public List<Document> search(String query, List<String> scopeFiles, int topK, double minCoverage) {
+    public List<Document> search(String query, Set<String> scopeDocKeys, int topK, double minCoverage) {
         if (query == null || query.isBlank() || topK <= 0) {
+            return List.of();
+        }
+        if (scopeDocKeys != null && scopeDocKeys.isEmpty()) {
             return List.of();
         }
         List<String> queryTerms = KeywordTextBuilder.queryTerms(query);
@@ -121,7 +126,7 @@ public class KeywordRetriever {
         }
         ensureSynced();
         String queryText = KeywordTextBuilder.buildQueryText(query);
-        String filter = ScopeFilterBuilder.build(scopeFiles);
+        String filter = ScopeFilterBuilder.buildKeywordByDocKeys(scopeDocKeys);
         int limit = Math.max(MIN_CANDIDATES, topK * CANDIDATE_MULTIPLIER);
         List<MilvusKeywordIndex.Hit> hits = keywordIndex.search(queryText, filter, limit);
         if (hits == null || hits.isEmpty()) {
@@ -152,7 +157,7 @@ public class KeywordRetriever {
         if (!KeywordTextBuilder.vocabularyCoverage(queryTerms, vocabulary).meets(threshold)) {
             return List.of();
         }
-        Set<String> scope = scopeFiles == null || scopeFiles.isEmpty() ? null : new HashSet<>(scopeFiles);
+        Set<String> scope = scopeDocKeys == null ? null : new HashSet<>(scopeDocKeys);
         List<Document> result = new ArrayList<>(Math.min(topK, docs.size()));
         for (MilvusKeywordIndex.Hit hit : hits) {
             if (result.size() >= topK) {
@@ -162,8 +167,8 @@ public class KeywordRetriever {
             if (doc == null || doc.getText() == null || doc.getText().isBlank()) {
                 continue;
             }
-            String fileName = fileNameOf(doc);
-            if (scope != null && (fileName == null || !scope.contains(fileName))) {
+            String docKey = docKeyOf(doc);
+            if (scope != null && (docKey == null || !scope.contains(docKey))) {
                 continue;
             }
             KeywordTextBuilder.Coverage coverage = KeywordTextBuilder.coverage(queryTerms, doc.getText());
@@ -198,7 +203,7 @@ public class KeywordRetriever {
                 if (doc == null || doc.getId() == null || doc.getId().isBlank()) {
                     continue;
                 }
-                chunks.add(new MilvusKeywordIndex.Chunk(doc.getId(), fileNameOf(doc),
+                chunks.add(new MilvusKeywordIndex.Chunk(doc.getId(), fileNameOf(doc), docKeyOf(doc),
                         chunkIndexOf(doc), doc.getText()));
             }
             if (!chunks.isEmpty()) {
@@ -370,7 +375,9 @@ public class KeywordRetriever {
                         ? (metadata.get("source") == null ? null : String.valueOf(metadata.get("source")))
                         : String.valueOf(metadata.get("fileName"));
                 enrichWithFile(metadata, fileName, fileByName);
-                chunks.add(new MilvusKeywordIndex.Chunk(id, fileName, chunkIndexOf(metadata), content));
+                String docKey = metadata.get("docKey") == null
+                        ? DocVersioning.docKey(fileName) : String.valueOf(metadata.get("docKey"));
+                chunks.add(new MilvusKeywordIndex.Chunk(id, fileName, docKey, chunkIndexOf(metadata), content));
             }
             offset += rows;
             if (rows < PAGE_SIZE) {
@@ -532,6 +539,20 @@ public class KeywordRetriever {
             return null;
         }
         return fileNameOf(doc.getMetadata());
+    }
+
+    private static String docKeyOf(Document doc) {
+        if (doc == null) {
+            return null;
+        }
+        Map<String, Object> metadata = doc.getMetadata();
+        if (metadata != null && metadata.get("docKey") != null) {
+            String key = String.valueOf(metadata.get("docKey"));
+            if (!key.isBlank()) {
+                return DocVersioning.docKey(key);
+            }
+        }
+        return DocVersioning.docKey(fileNameOf(doc));
     }
 
     private static String fileNameOf(Map<String, Object> metadata) {

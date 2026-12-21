@@ -7,7 +7,10 @@ import io.milvus.v2.client.MilvusClientV2;
 import io.milvus.v2.common.DataType;
 import io.milvus.v2.common.IndexParam;
 import io.milvus.v2.service.collection.request.CreateCollectionReq;
+import io.milvus.v2.service.collection.request.DescribeCollectionReq;
+import io.milvus.v2.service.collection.request.DropCollectionReq;
 import io.milvus.v2.service.collection.request.HasCollectionReq;
+import io.milvus.v2.service.collection.response.DescribeCollectionResp;
 import io.milvus.v2.service.collection.request.LoadCollectionReq;
 import io.milvus.v2.service.index.request.CreateIndexReq;
 import io.milvus.v2.service.vector.request.DeleteReq;
@@ -37,7 +40,8 @@ import java.util.Set;
  * <p>集合结构：</p>
  * <ul>
  *   <li>{@code chunk_id}：分片主键（与向量集合 {@code vector_store.doc_id} 一致）；</li>
- *   <li>{@code source}：来源文件名，用于按知识库范围过滤（与向量集合的 source 过滤一致）；</li>
+ *   <li>{@code source}：来源文件名；</li>
+ *   <li>{@code doc_key}：逻辑文档标识，用于按文档权限与范围过滤（doc_key in [...]）；</li>
  *   <li>{@code chunk_index}：分片序号；</li>
  *   <li>{@code text}：分片正文（开启分析器，BM25 函数的输入字段）；</li>
  *   <li>{@code sparse}：BM25 函数输出的稀疏向量，建 {@code SPARSE_INVERTED_INDEX} 索引。</li>
@@ -54,6 +58,8 @@ public class MilvusKeywordIndex {
     static final int MAX_TEXT_CHARS = 20000;
     /** 来源文件名最大字符数 */
     static final int MAX_SOURCE_CHARS = 300;
+    /** 逻辑文档标识最大字符数 */
+    static final int MAX_DOC_KEY_CHARS = 500;
     /** 单批写入条数 */
     static final int INSERT_BATCH = 200;
     /** 单批删除条数（过滤表达式中 id 列表长度） */
@@ -64,7 +70,7 @@ public class MilvusKeywordIndex {
     }
 
     /** 写入全文索引的分片记录 */
-    public record Chunk(String id, String source, int chunkIndex, String text) {
+    public record Chunk(String id, String source, String docKey, int chunkIndex, String text) {
     }
 
     private final String host;
@@ -106,12 +112,29 @@ public class MilvusKeywordIndex {
             MilvusClientV2 c = client();
             boolean exists = Boolean.TRUE.equals(c.hasCollection(
                     HasCollectionReq.builder().collectionName(collection).build()));
+            if (exists && !hasDocKeyField(c)) {
+                // 旧版全文集合缺少 doc_key 列（无法按授权范围过滤）：直接重建，由启动差异同步补齐数据
+                c.dropCollection(DropCollectionReq.builder().collectionName(collection).build());
+                exists = false;
+                log.info("关键词全文检索集合 {} 缺少 doc_key 字段，已删除重建", collection);
+            }
             if (!exists) {
                 createCollection(c);
                 log.info("关键词全文检索集合 {} 已创建（分析器 {}，BM25 函数 + SPARSE_INVERTED_INDEX）", collection, analyzer);
             }
             c.loadCollection(LoadCollectionReq.builder().collectionName(collection).build());
             ready = true;
+        }
+    }
+
+    private boolean hasDocKeyField(MilvusClientV2 c) {
+        try {
+            DescribeCollectionResp resp = c.describeCollection(
+                    DescribeCollectionReq.builder().collectionName(collection).build());
+            return resp != null && resp.getFieldNames() != null && resp.getFieldNames().contains("doc_key");
+        } catch (Exception e) {
+            log.warn("探测关键词全文集合字段失败，将按缺失处理: {}", e.getMessage());
+            return false;
         }
     }
 
@@ -125,6 +148,8 @@ public class MilvusKeywordIndex {
                                 .isPrimaryKey(true).build(),
                         CreateCollectionReq.FieldSchema.builder()
                                 .name("source").dataType(DataType.VarChar).maxLength(1024).build(),
+                        CreateCollectionReq.FieldSchema.builder()
+                                .name("doc_key").dataType(DataType.VarChar).maxLength(1024).build(),
                         CreateCollectionReq.FieldSchema.builder()
                                 .name("chunk_index").dataType(DataType.Int64).build(),
                         CreateCollectionReq.FieldSchema.builder()
@@ -180,6 +205,7 @@ public class MilvusKeywordIndex {
                 JsonObject row = new JsonObject();
                 row.addProperty("chunk_id", chunk.id());
                 row.addProperty("source", truncate(chunk.source() == null ? "" : chunk.source(), MAX_SOURCE_CHARS));
+                row.addProperty("doc_key", truncate(chunk.docKey() == null ? "" : chunk.docKey(), MAX_DOC_KEY_CHARS));
                 row.addProperty("chunk_index", (long) chunk.chunkIndex());
                 String text = chunk.text() == null ? "" : chunk.text();
                 row.addProperty("text", truncate(text, MAX_TEXT_CHARS));

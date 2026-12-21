@@ -1,10 +1,14 @@
 package com.henry.rag.controller;
 
+import com.henry.rag.access.AccessControlService;
+import com.henry.rag.access.AuditService;
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.common.BaseResponse;
 import com.henry.rag.common.ErrorCode;
 import com.henry.rag.common.ResultUtils;
+import com.henry.rag.context.BaseContext;
 import com.henry.rag.entity.AliOssFile;
+import com.henry.rag.exception.BusinessException;
 import com.henry.rag.pojo.dto.SourceLocateRequest;
 import com.henry.rag.pojo.vo.SourceLocateVO;
 import com.henry.rag.service.SourceFileService;
@@ -42,6 +46,8 @@ import java.time.Duration;
 public class SourceFileController {
 
     private final SourceFileService sourceFileService;
+    private final AccessControlService accessControlService;
+    private final AuditService auditService;
 
     @Operation(summary = "preview", description = "内嵌查看原文件（inline，支持 PDF/图片/文本）")
     @GetMapping("/preview")
@@ -61,8 +67,15 @@ public class SourceFileController {
         if (request == null || request.getFileId() == null) {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "缺少文件 ID");
         }
+        Long userId = BaseContext.getCurrentId();
         try {
+            AliOssFile file = sourceFileService.requireFile(request.getFileId());
+            accessControlService.requireView(userId, file);
+            auditService.allow(userId, "FILE_LOCATE", "DOC", AccessControlService.docKeyOf(file),
+                    "定位资料「" + file.getFileName() + "」");
             return ResultUtils.success(sourceFileService.locate(request.getFileId(), request.getNeedle()));
+        } catch (BusinessException e) {
+            return ResultUtils.error(e.getCode(), e.getMessage());
         } catch (IllegalArgumentException e) {
             return ResultUtils.error(ErrorCode.NOT_FOUND_ERROR, e.getMessage());
         } catch (IllegalStateException e) {
@@ -79,9 +92,19 @@ public class SourceFileController {
         byte[] bytes;
         try {
             file = sourceFileService.requireFile(id);
+            Long userId = BaseContext.getCurrentId();
+            try {
+                accessControlService.requireView(userId, file);
+            } catch (BusinessException e) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, e.getMessage());
+            }
+            auditService.allow(userId, attachment ? "FILE_DOWNLOAD" : "FILE_PREVIEW", "DOC",
+                    AccessControlService.docKeyOf(file), "查看资料「" + file.getFileName() + "」");
             bytes = sourceFileService.loadBytes(file);
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, e.getMessage());
+        } catch (ResponseStatusException e) {
+            throw e;
         } catch (Exception e) {
             log.error("读取原文件失败: fileId={}", id, e);
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "读取原文件失败");

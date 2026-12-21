@@ -1,5 +1,11 @@
 package com.henry.rag.common;
 
+import com.alibaba.fastjson2.JSON;
+import com.henry.rag.access.AccessControlService;
+import com.henry.rag.annotation.AdminOnly;
+import com.henry.rag.common.BaseResponse;
+import com.henry.rag.common.ErrorCode;
+import com.henry.rag.common.ResultUtils;
 import com.henry.rag.constant.JwtClaimsConstant;
 import com.henry.rag.context.BaseContext;
 import com.henry.rag.config.JwtProperties;
@@ -24,6 +30,9 @@ public class JwtTokenUserInterceptor implements HandlerInterceptor {
 
     @Autowired
     private JwtProperties jwtProperties;
+
+    @Autowired
+    private AccessControlService accessControlService;
 
     /**
      * 校验jwt
@@ -55,6 +64,17 @@ public class JwtTokenUserInterceptor implements HandlerInterceptor {
             Long userId = Long.valueOf(claims.get(JwtClaimsConstant.USER_ID).toString());
             log.info("当前用户的id：{}", userId);
             BaseContext.setCurrentId(userId);
+            // 管理员接口校验：@AdminOnly 标注的方法或控制器仅超级管理员可访问
+            HandlerMethod handlerMethod = (HandlerMethod) handler;
+            boolean adminOnly = handlerMethod.hasMethodAnnotation(AdminOnly.class)
+                    || handlerMethod.getBeanType().isAnnotationPresent(AdminOnly.class);
+            if (adminOnly && !accessControlService.isAdmin(userId)) {
+                response.setStatus(403);
+                response.setContentType("application/json;charset=UTF-8");
+                BaseResponse<?> body = ResultUtils.error(ErrorCode.NO_AUTH_ERROR, "需要管理员权限");
+                response.getWriter().write(JSON.toJSONString(body));
+                return false;
+            }
             //3、通过，放行
             return true;
         }

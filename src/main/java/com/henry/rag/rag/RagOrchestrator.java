@@ -2,6 +2,10 @@ package com.henry.rag.rag;
 
 import com.alibaba.fastjson2.JSON;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.henry.rag.access.AccessControlService;
+import com.henry.rag.access.AccessScope;
+import com.henry.rag.access.AuditService;
+import com.henry.rag.context.BaseContext;
 import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.mapper.AliOssFileMapper;
 import com.henry.rag.structured.StructuredDataService;
@@ -142,6 +146,8 @@ public class RagOrchestrator {
     private final HybridRetriever hybridRetriever;
     private final GroundednessValidator groundednessValidator;
     private final QueryRewriter queryRewriter;
+    private final AccessControlService accessControlService;
+    private final AuditService auditService;
     private final ExecutorService mapExecutor;
 
     public RagOrchestrator(ChatModel chatModel, ChatMemory chatMemory, VectorStore vectorStore,
@@ -149,7 +155,8 @@ public class RagOrchestrator {
                            StructuredDataService structuredDataService, ToolCallingService toolCallingService,
                            AliOssFileMapper aliOssFileMapper, DocLifecycleGuard docLifecycleGuard,
                            DocumentReranker documentReranker, HybridRetriever hybridRetriever,
-                           GroundednessValidator groundednessValidator, QueryRewriter queryRewriter) {
+                           GroundednessValidator groundednessValidator, QueryRewriter queryRewriter,
+                           AccessControlService accessControlService, AuditService auditService) {
         this.memoryClient = ChatClient.builder(chatModel)
                 .defaultAdvisors(
                         PromptChatMemoryAdvisor.builder(chatMemory).build(),
@@ -167,6 +174,8 @@ public class RagOrchestrator {
         this.hybridRetriever = hybridRetriever;
         this.groundednessValidator = groundednessValidator;
         this.queryRewriter = queryRewriter;
+        this.accessControlService = accessControlService;
+        this.auditService = auditService;
         this.mapExecutor = Executors.newFixedThreadPool(MAP_CONCURRENCY, r -> {
             Thread t = new Thread(r, "rag-map-worker");
             t.setDaemon(true);
@@ -184,11 +193,29 @@ public class RagOrchestrator {
      */
     public Flux<ServerSentEvent<String>> answer(String question, List<String> sources, String conversationId) {
         String original = question == null ? "" : question.strip();
+        // 访问控制：HTTP 入口从 JWT 拦截器拿到当前用户；评估/定时任务等内部调用没有登录上下文，按管理员处理
+        Long userId = BaseContext.getCurrentId();
+        AccessScope accessScope = accessControlService.resolve(userId);
+        if (accessScope.isEmpty()) {
+            // 空授权必须直接返回空结果，绝不能退化为「不限范围」去检索全库
+            auditService.deny(userId, "RAG_QUERY", "KNOWLEDGE", null,
+                    "无授权资料范围，拒绝检索；勾选 sources=" + safeSources(sources));
+            RagMeta deniedMeta = RagMeta.builder()
+                    .mode(RagMode.SCOPED_VECTOR.getCode())
+                    .modeLabel(RagMode.SCOPED_VECTOR.getLabel())
+                    .reason("当前账号暂无可访问的知识库资料，请联系管理员分配资料权限")
+                    .scopeSource("selected")
+                    .build();
+            return Flux.just(metaEvent(deniedMeta),
+                    tokenEvent("当前账号暂无可访问的知识库资料，请联系管理员分配资料权限。"), doneEvent());
+        }
+        // 非管理员：对话记忆按「用户 + 当前授权范围指纹」隔离，权限变更/回收后不会复用旧范围的记忆
+        String conversationBase = conversationBaseId(conversationId, accessScope);
         // 多轮指代消解：把「那玩游戏呢？」这类追问改写成独立问句后再路由与检索；
         // 改写失败 / 超时自动回退原问题，不影响问答主流程
         String q = original;
         if (queryRewriter != null) {
-            String rewritten = queryRewriter.rewrite(original, conversationId);
+            String rewritten = queryRewriter.rewrite(original, conversationBase);
             if (rewritten != null && !rewritten.isBlank() && !rewritten.equals(original)) {
                 log.info("查询改写（多轮指代消解）：{} -> {}", original, rewritten);
                 q = rewritten;
@@ -196,14 +223,16 @@ public class RagOrchestrator {
         }
         RouteDecision decision;
         try {
-            decision = queryRouter.route(q, sources);
+            decision = queryRouter.route(q, sources, accessScope);
         } catch (Exception e) {
-            log.warn("查询路由失败，降级为全库向量检索: {}", e.getMessage());
+            log.warn("查询路由失败，降级为向量检索: {}", e.getMessage());
+            // 降级时仍保守收敛到当前授权范围（管理员才允许不限范围）
             decision = RouteDecision.builder()
-                    .mode(RagMode.VECTOR)
+                    .mode(accessScope.admin() ? RagMode.VECTOR : RagMode.SCOPED_VECTOR)
                     .scopeFiles(List.of())
+                    .scopeDocKeys(accessScope.admin() ? null : accessScope.docKeys())
                     .scopeSource("all")
-                    .reason("路由异常，已降级为全库向量检索")
+                    .reason("路由异常，已降级为授权范围内向量检索")
                     .build();
         }
         if (!q.equals(original)) {
@@ -218,9 +247,18 @@ public class RagOrchestrator {
                     .build();
             return Flux.just(metaEvent(meta), tokenEvent(decision.getReason()), doneEvent());
         }
+        if (decision.isScopeUnavailable()) {
+            auditService.deny(userId, "RAG_QUERY", "KNOWLEDGE", null,
+                    "所选范围不可用或越权：" + String.join(",", safeList(sources)));
+        } else {
+            auditService.allow(userId, "RAG_QUERY", "KNOWLEDGE",
+                    accessScope.admin() ? "ALL" : String.join(",", accessScope.docKeys()),
+                    "mode=" + decision.getMode().getCode() + ", scopeFiles=" + safeList(decision.getScopeFiles())
+                            + ", sources=" + safeSources(sources));
+        }
         // 对话记忆按检索范围隔离：同一会话切换文档范围后，不携带旧范围的回答作为上下文，
         // 避免模型把旧文档的结论套到当前所选文档上（也避免跨范围串答）。
-        String memoryId = scopedMemoryId(conversationId, decision.getScopeFiles());
+        String memoryId = scopedMemoryId(conversationBase, decision.getScopeFiles());
         return switch (decision.getMode()) {
             case STRUCTURED_SQL -> structuredAnswer(q, decision, memoryId);
             case MAP_REDUCE -> mapReduceAnswer(q, decision, memoryId);
@@ -233,6 +271,49 @@ public class RagOrchestrator {
      * 按「范围文件名集合」派生独立的对话记忆标识。
      * 范围为空时沿用原会话 ID；范围非空时追加范围指纹，相当于每个文档范围一份独立上下文。
      */
+    /**
+     * 非管理员对话记忆前缀：带用户 ID 与当前授权文档集合指纹；授权变更后记忆自动失效。
+     */
+    static String conversationBaseId(String conversationId, AccessScope accessScope) {
+        if (accessScope == null || accessScope.admin() || conversationId == null) {
+            return conversationId;
+        }
+        List<String> sorted = new ArrayList<>(new LinkedHashSet<>(accessScope.docKeys()));
+        sorted.sort(String::compareTo);
+        String fingerprint = Integer.toHexString(String.join("|", sorted).hashCode());
+        return conversationId + "#u" + accessScope.userId() + "-acl-" + fingerprint;
+    }
+
+    private static String safeSources(List<String> sources) {
+        if (sources == null || sources.isEmpty()) {
+            return "[]";
+        }
+        return "[" + String.join(",", safeList(sources)) + "]";
+    }
+
+    private static List<String> safeList(List<String> list) {
+        if (list == null) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>(list.size());
+        for (String item : list) {
+            if (item != null && !item.isBlank()) {
+                out.add(truncate(item, 60));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 当前决策下可用的结构化表：已携带决策结果则直接二次按授权范围过滤，否则按范围查询后过滤。
+     */
+    private List<StructuredTableMeta> tablesForScope(RouteDecision decision) {
+        List<StructuredTableMeta> tables = decision.getStructuredTables() != null
+                ? decision.getStructuredTables()
+                : structuredDataService.listTables(decision.getScopeFiles());
+        return QueryRouter.filterTables(tables, decision.getScopeDocKeys());
+    }
+
     static String scopedMemoryId(String conversationId, List<String> scopeFiles) {
         if (conversationId == null || scopeFiles == null || scopeFiles.isEmpty()) {
             return conversationId;
@@ -250,15 +331,13 @@ public class RagOrchestrator {
 
     private Flux<ServerSentEvent<String>> vectorAnswer(String question, RouteDecision decision,
                                                        String conversationId, boolean allowToolFallback) {
-        List<Document> docs = retrieveVectorDocs(question, decision.getScopeFiles());
+        List<Document> docs = retrieveVectorDocs(question, decision.getScopeFiles(), decision.getScopeDocKeys());
         List<Document> dedup = dedupeById(docs);
         List<String> sources = collectSources(dedup);
 
         if (dedup.isEmpty() && allowToolFallback) {
             // 向量零召回兜底：若范围内存在结构化表，交由 Tool Calling 让模型自主选择工具再试
-            List<StructuredTableMeta> tables = decision.getStructuredTables() != null
-                    ? decision.getStructuredTables()
-                    : structuredDataService.listTables(decision.getScopeFiles());
+            List<StructuredTableMeta> tables = tablesForScope(decision);
             if (!tables.isEmpty()) {
                 String detail = decision.getScopeFiles().isEmpty()
                         ? "向量检索未召回相关分片，但知识库中存在结构化数据表，切换为 Tool Calling 兜底路由"
@@ -266,6 +345,7 @@ public class RagOrchestrator {
                 RouteDecision toolDecision = RouteDecision.builder()
                         .mode(RagMode.TOOL_CALLING)
                         .scopeFiles(decision.getScopeFiles())
+                        .scopeDocKeys(decision.getScopeDocKeys())
                         .scopeSource(decision.getScopeSource())
                         .structuredTables(tables)
                         .reason(detail + "；" + decision.getReason())
@@ -328,8 +408,11 @@ public class RagOrchestrator {
         return Flux.concat(Flux.just(metaEvent(meta)), body);
     }
 
-    private List<Document> retrieveVectorDocs(String question, List<String> scopeFiles) {
-        String filter = ScopeFilterBuilder.build(scopeFiles);
+    private List<Document> retrieveVectorDocs(String question, List<String> scopeFiles, Set<String> scopeDocKeys) {
+        if (scopeDocKeys != null && scopeDocKeys.isEmpty()) {
+            return List.of();
+        }
+        String filter = ScopeFilterBuilder.buildByDocKeys(scopeDocKeys);
         // 先剔除已下线/已过期资料的分片，再做空结果判定与相关性过滤
         List<Document> docs = docLifecycleGuard.keepActive(searchVector(question, filter, VECTOR_TOP_K, VECTOR_THRESHOLD));
         if ((docs == null || docs.isEmpty()) && filter != null) {
@@ -339,7 +422,7 @@ public class RagOrchestrator {
         // 召回阶段不做相关性裁剪：向量候选与 BM25 关键词候选全部进入 RRF 融合，
         // 再由精排模型按问题相关性重排，精排之后才按精排分数做相对阈值裁剪。
         // 这样避免低向量分但字面精确命中的分片在精排前就被误杀。
-        List<Document> candidates = hybridRetriever.merge(question, scopeFiles,
+        List<Document> candidates = hybridRetriever.merge(question, scopeDocKeys,
                 docs == null ? List.of() : docs);
         List<Document> reranked = documentReranker.rerank(question, candidates);
         // 精排裁剪后做父分片上下文展开：以子分片精确命中，用父分片提供完整上下文
@@ -396,7 +479,7 @@ public class RagOrchestrator {
     // ---------------------------------------------------------------------
 
     private Flux<ServerSentEvent<String>> structuredAnswer(String question, RouteDecision decision, String conversationId) {
-        List<StructuredTableMeta> tables = decision.getStructuredTables();
+        List<StructuredTableMeta> tables = tablesForScope(decision);
         StructuredQueryResult result = structuredQueryService.execute(question, tables);
         if (result == null || !result.isSuccess()) {
             String error = result == null ? "未知错误" : result.getError();
@@ -404,6 +487,7 @@ public class RagOrchestrator {
             RouteDecision fallback = RouteDecision.builder()
                     .mode(RagMode.TOOL_CALLING)
                     .scopeFiles(decision.getScopeFiles())
+                    .scopeDocKeys(decision.getScopeDocKeys())
                     .scopeSource(decision.getScopeSource())
                     .structuredTables(tables)
                     .reason("识别为统计/查询类问题，但规则化 SQL 未能完成，切换为 Tool Calling 兜底路由，由大模型重新选择工具；"
@@ -482,7 +566,7 @@ public class RagOrchestrator {
     // ---------------------------------------------------------------------
 
     private Flux<ServerSentEvent<String>> mapReduceAnswer(String question, RouteDecision decision, String conversationId) {
-        List<Document> chunks = retrieveScopeChunks(question, decision.getScopeFiles());
+        List<Document> chunks = retrieveScopeChunks(question, decision.getScopeFiles(), decision.getScopeDocKeys());
         List<Document> dedup = dedupeById(chunks);
         dedup.sort(Comparator.comparing(this::docSource).thenComparingInt(RagOrchestrator::chunkIndex));
 
@@ -545,15 +629,18 @@ public class RagOrchestrator {
      * 取范围内分片：按文件登记的 chunk_count 估算总量，用 similarityThresholdAll + topK 拉取全部，
      * 而不是只取 Top-20，保证总结类问题覆盖完整。
      */
-    private List<Document> retrieveScopeChunks(String question, List<String> scopeFiles) {
-        int total = estimateChunkTotal(scopeFiles);
+    private List<Document> retrieveScopeChunks(String question, List<String> scopeFiles, Set<String> scopeDocKeys) {
+        if (scopeDocKeys != null && scopeDocKeys.isEmpty()) {
+            return List.of();
+        }
+        int total = estimateChunkTotal(scopeFiles, scopeDocKeys);
         int topK = Math.min(Math.max(total > 0 ? total : 200, 20), 500);
         try {
             SearchRequest.Builder builder = SearchRequest.builder()
                     .query(question)
                     .topK(topK)
                     .similarityThresholdAll();
-            String filter = ScopeFilterBuilder.build(scopeFiles);
+            String filter = ScopeFilterBuilder.buildByDocKeys(scopeDocKeys);
             if (filter != null) {
                 builder.filterExpression(filter);
             }
@@ -565,7 +652,7 @@ public class RagOrchestrator {
         }
     }
 
-    private int estimateChunkTotal(List<String> scopeFiles) {
+    private int estimateChunkTotal(List<String> scopeFiles, Set<String> scopeDocKeys) {
         try {
             List<AliOssFile> files = aliOssFileMapper.selectList(null);
             if (files == null) {
@@ -574,8 +661,14 @@ public class RagOrchestrator {
             Set<String> scope = scopeFiles == null ? null : new LinkedHashSet<>(scopeFiles);
             int total = 0;
             for (AliOssFile file : files) {
-                if (scope != null && !scope.contains(file.getFileName())) {
+                if (scope != null && !scope.isEmpty() && !scope.contains(file.getFileName())) {
                     continue;
+                }
+                if (scopeDocKeys != null) {
+                    String docKey = AccessControlService.docKeyOf(file);
+                    if (docKey == null || !scopeDocKeys.contains(docKey)) {
+                        continue;
+                    }
                 }
                 if (!DocLifecyclePolicy.isActive(file)) {
                     continue;
@@ -702,12 +795,10 @@ public class RagOrchestrator {
      */
     private Flux<ServerSentEvent<String>> toolCallingAnswer(String question, RouteDecision decision,
                                                             String conversationId, String hint) {
-        List<StructuredTableMeta> tables = decision.getStructuredTables() != null
-                ? decision.getStructuredTables()
-                : structuredDataService.listTables(decision.getScopeFiles());
+        List<StructuredTableMeta> tables = tablesForScope(decision);
         ToolPlanOutcome outcome;
         try {
-            outcome = toolCallingService.planAndExecute(question, decision.getScopeFiles(), tables, hint);
+            outcome = toolCallingService.planAndExecute(question, decision.getScopeDocKeys(), tables, hint);
         } catch (Exception e) {
             log.warn("Tool Calling 兜底执行失败: {}", e.getMessage());
             outcome = null;
@@ -720,6 +811,7 @@ public class RagOrchestrator {
                     .mode(decision.getScopeFiles() == null || decision.getScopeFiles().isEmpty()
                             ? RagMode.VECTOR : RagMode.SCOPED_VECTOR)
                     .scopeFiles(decision.getScopeFiles())
+                    .scopeDocKeys(decision.getScopeDocKeys())
                     .scopeSource(decision.getScopeSource())
                     .reason("Tool Calling 兜底未取得工具结果，已降级为向量检索；" + decision.getReason())
                     .fallbackNote(joinNotes(decision.getFallbackNote(), why))

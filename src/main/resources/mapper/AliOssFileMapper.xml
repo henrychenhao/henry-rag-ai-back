@@ -16,6 +16,7 @@
             <result property="effectiveTo" column="effective_to" />
             <result property="reviewCycleDays" column="review_cycle_days" />
             <result property="owner" column="owner" />
+            <result property="uploaderId" column="uploader_id" />
             <result property="url" column="url" />
             <result property="vectorId" column="vector_id" />
             <result property="chunkStrategy" column="chunk_strategy" />
@@ -25,11 +26,14 @@
     </resultMap>
 
     <sql id="Base_Column_List">
-        id,file_name,doc_key,version,doc_status,prev_version_id,content_hash,effective_from,effective_to,review_cycle_days,owner,url,vector_id,chunk_strategy,chunk_count,create_time,update_time
+        id,file_name,doc_key,version,doc_status,prev_version_id,content_hash,effective_from,effective_to,review_cycle_days,owner,uploader_id,url,vector_id,chunk_strategy,chunk_count,create_time,update_time
     </sql>
     <select id="findByFileNameContaining" resultType="com.henry.rag.entity.AliOssFile">
         SELECT * FROM ali_oss_file
-        WHERE file_name LIKE CONCAT('%', #{fileName}, '%')
+        WHERE 1 = 1
+        <if test="fileName != null and fileName != ''">
+            AND file_name LIKE CONCAT('%', #{fileName}, '%')
+        </if>
         <choose>
             <when test="docStatus != null and docStatus != ''">
                 AND doc_status = #{docStatus}
@@ -38,6 +42,22 @@
                 AND COALESCE(doc_status, 'ACTIVE') != 'DELETED'
             </otherwise>
         </choose>
+        <if test="allowedDocKeys != null and allowedDocKeys.size() > 0">
+            AND (
+                doc_key IN
+                <foreach collection="allowedDocKeys" item="dk" open="(" separator="," close=")">
+                    #{dk}
+                </foreach>
+                OR (doc_key IS NULL AND file_name IN
+                <foreach collection="allowedDocKeys" item="dk" open="(" separator="," close=")">
+                    #{dk}
+                </foreach>
+                )
+            )
+        </if>
+        <if test="allowedDocKeys != null and allowedDocKeys.size() == 0">
+            AND 1 = 0
+        </if>
         ORDER BY id
     </select>
 </mapper>

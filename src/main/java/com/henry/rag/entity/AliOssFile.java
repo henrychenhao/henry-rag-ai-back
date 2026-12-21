@@ -77,6 +77,11 @@ public class AliOssFile {
     private String owner;
 
     /**
+     * 上传人用户 ID（所有者，可管理该资料）
+     */
+    private Long uploaderId;
+
+    /**
      * 链接地址
      */
     private String url;

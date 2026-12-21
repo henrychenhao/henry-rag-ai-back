@@ -1,5 +1,6 @@
 package com.henry.rag.controller;
 
+import com.henry.rag.annotation.AdminOnly;
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.common.BaseResponse;
 import com.henry.rag.common.PageResult;
@@ -27,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 
 @Tag(name="WordFrequencyController",description = "分词统计控制器")
 @Slf4j
+@AdminOnly
 @RestController
 @RequestMapping(ApplicationConstant.API_VERSION + "/frequency")
 public class WordFrequencyController {

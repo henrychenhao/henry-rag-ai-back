@@ -18,7 +18,8 @@ import org.apache.ibatis.annotations.Param;
 public interface AliOssFileMapper extends BaseMapper<AliOssFile> {
 
     IPage<AliOssFile> findByFileNameContaining(Page<AliOssFile> page, @Param("fileName") String fileName,
-                                              @Param("docStatus") String docStatus);
+                                              @Param("docStatus") String docStatus,
+                                              @Param("allowedDocKeys") java.util.List<String> allowedDocKeys);
 }
 
 

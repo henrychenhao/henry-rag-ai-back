@@ -4,7 +4,10 @@ import com.alibaba.fastjson2.JSON;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.henry.rag.access.AccessControlService;
+import com.henry.rag.access.AccessScope;
 import com.henry.rag.common.BaseResponse;
+import com.henry.rag.context.BaseContext;
 import com.henry.rag.common.ErrorCode;
 import com.henry.rag.common.ResultUtils;
 import com.henry.rag.entity.AliOssFile;
@@ -57,6 +60,9 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
 
     @Autowired
     private HybridRetriever hybridRetriever;
+
+    @Autowired
+    private AccessControlService accessControlService;
 
     @Override
     public AliOssFile findLatestByDocKey(String docKey) {
@@ -120,8 +126,17 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
     @Override
     public BaseResponse queryPage(QueryFileDTO request) {
         Page<AliOssFile> page = new Page<>(request.getPage(), request.getPageSize());
+        // 访问控制：普通用户只能看到授权范围内的资料（含其历史版本）；管理员不限制
+        List<String> allowedDocKeys = null;
+        if (accessControlService != null) {
+            AccessScope scope = accessControlService.resolve(BaseContext.getCurrentId());
+            if (!scope.admin()) {
+                allowedDocKeys = new ArrayList<>(scope.docKeys());
+            }
+        }
         IPage<AliOssFile> fileList = aliOssFileMapper.findByFileNameContaining(page, request.getFileName(),
-                request.getDocStatus() == null || request.getDocStatus().isBlank() ? null : request.getDocStatus().trim().toUpperCase());
+                request.getDocStatus() == null || request.getDocStatus().isBlank() ? null : request.getDocStatus().trim().toUpperCase(),
+                allowedDocKeys);
         return ResultUtils.success(fileList);
     }
 

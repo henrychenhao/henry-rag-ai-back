@@ -9,6 +9,8 @@ package com.henry.rag.controller;
  */
 
 import com.alibaba.fastjson2.JSON;
+import com.henry.rag.access.AccessControlService;
+import com.henry.rag.access.AuditService;
 import com.henry.rag.chunking.ChunkRecommender;
 import com.henry.rag.chunking.ChunkingOptions;
 import com.henry.rag.chunking.ChunkingService;
@@ -17,6 +19,7 @@ import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.common.BaseResponse;
 import com.henry.rag.common.ErrorCode;
 import com.henry.rag.common.ResultUtils;
+import com.henry.rag.context.BaseContext;
 import com.henry.rag.entity.AliOssFile;
 import com.henry.rag.entity.LifecycleNotice;
 import com.henry.rag.pojo.dto.FileMetaUpdateRequest;
@@ -28,6 +31,7 @@ import com.henry.rag.pojo.vo.ChunkRecommendationVO;
 import com.henry.rag.pojo.vo.LifecycleScanVO;
 import com.henry.rag.pojo.vo.VersionDiffVO;
 import com.henry.rag.rag.HybridRetriever;
+import com.henry.rag.rag.QueryRouter;
 import com.henry.rag.service.AliOssFileService;
 import com.henry.rag.service.KbLifecycleService;
 import com.henry.rag.service.VersionDiffService;
@@ -93,6 +97,12 @@ public class KnowledgeController {
 
     @Autowired
     private HybridRetriever hybridRetriever;
+
+    @Autowired
+    private AccessControlService accessControlService;
+
+    @Autowired
+    private AuditService auditService;
 
     /**
      * 上传附件接口
@@ -162,6 +172,10 @@ public class KnowledgeController {
 
         // 同一逻辑文档的最新版本（不限状态，已下线/已过期资料再次上传也作为新版本处理）；升级前的历史数据按规范化文件名匹配
         AliOssFile latest = aliOssFileService.findLatestByDocKey(docKey);
+        if (latest != null && accessControlService != null) {
+            // 换版需要对该资料有管理权限（管理员 / 上传人 / 角色授予 MANAGE）
+            accessControlService.requireManage(latest);
+        }
         int latestVersion = latest == null || latest.getVersion() == null ? 0 : latest.getVersion();
         if (latest != null && DocLifecyclePolicy.isActive(latest)
                 && contentHash != null && contentHash.equalsIgnoreCase(latest.getContentHash())) {
@@ -211,6 +225,7 @@ public class KnowledgeController {
                 .contentHash(contentHash)
                 .effectiveFrom(new Date(now))
                 .owner(latest == null ? null : latest.getOwner())
+                .uploaderId(resolveUploaderId(latest))
                 .reviewCycleDays(latest == null ? null : latest.getReviewCycleDays())
                 .url(url)
                 .chunkStrategy(options.strategyEnum().name())
@@ -253,12 +268,58 @@ public class KnowledgeController {
             throw e;
         }
 
+        if (auditService != null) {
+            auditService.allow(BaseContext.getCurrentId(), latest == null ? "FILE_UPLOAD" : "FILE_VERSION",
+                    "DOC", docKey, "上传「" + originalFilename + "」v" + version + "（chunks=" + splitDocuments.size() + "）");
+        }
         // 8. 新版本就绪后切换：旧版本下线（SUPERSEDED），清理旧向量与旧结构化表
         if (latest != null) {
             supersedeOldVersion(latest);
             return "文件上传成功：「" + originalFilename + "」已更新为 v" + version + "，旧版本 v" + latestVersion + " 已下线";
         }
         return "文件上传成功";
+    }
+
+    /**
+     * 资料所有者：换版沿用原上传人（管理员代传不会夺走归属），首次上传为当前用户。
+     */
+    private Long resolveUploaderId(AliOssFile latest) {
+        if (latest != null && latest.getUploaderId() != null) {
+            return latest.getUploaderId();
+        }
+        return BaseContext.getCurrentId();
+    }
+
+    private List<AliOssFile> requireManageFiles(List<Long> ids, String action) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        List<AliOssFile> files = aliOssFileService.listByIds(ids);
+        if (files != null) {
+            for (AliOssFile file : files) {
+                if (accessControlService != null) {
+                    accessControlService.requireManage(file);
+                }
+                if (auditService != null) {
+                    auditService.allow(BaseContext.getCurrentId(), action, "DOC",
+                            AccessControlService.docKeyOf(file), "操作资料「" + file.getFileName() + "」");
+                }
+            }
+        }
+        return files == null ? List.of() : files;
+    }
+
+    private void requireViewModelFiles(Long fromId, Long toId) {
+        if (accessControlService == null) {
+            return;
+        }
+        Long userId = BaseContext.getCurrentId();
+        for (Long id : List.of(fromId, toId)) {
+            AliOssFile file = id == null ? null : aliOssFileService.getById(id);
+            if (file != null) {
+                accessControlService.requireView(userId, file);
+            }
+        }
     }
 
     /**
@@ -464,24 +525,33 @@ public class KnowledgeController {
     @Operation(summary = "delete", description = "文件删除（软删：移入回收站，保留原文件与历史引用，可恢复）")
     @DeleteMapping("/delete")
     public BaseResponse deleteFiles(@RequestParam("ids") List<Long> ids) {
+        requireManageFiles(ids, "FILE_DELETE");
         return aliOssFileService.deleteFiles(ids);
     }
 
     @Operation(summary = "restore", description = "从回收站恢复资料（仅最新版本可恢复，恢复后重新参与检索）")
     @PostMapping("/restore")
     public BaseResponse restoreFiles(@RequestParam("ids") List<Long> ids) {
+        requireManageFiles(ids, "FILE_RESTORE");
         return aliOssFileService.restoreFiles(ids);
     }
 
     @Operation(summary = "purge", description = "彻底删除回收站中的资料（清理向量、原文件、结构化表与提醒，不可恢复）")
     @DeleteMapping("/purge")
     public BaseResponse purgeFiles(@RequestParam("ids") List<Long> ids) {
+        requireManageFiles(ids, "FILE_PURGE");
         return aliOssFileService.purgeFiles(ids);
     }
 
     @Operation(summary = "fileVersions", description = "查询同一资料的全部版本（按版本号倒序）")
     @GetMapping("/file/versions")
     public BaseResponse<List<AliOssFile>> listFileVersions(@RequestParam("id") Long id) {
+        if (accessControlService != null && id != null) {
+            AliOssFile target = aliOssFileService.getById(id);
+            if (target != null) {
+                accessControlService.requireView(BaseContext.getCurrentId(), target);
+            }
+        }
         try {
             return ResultUtils.success(aliOssFileService.listVersions(id));
         } catch (IllegalArgumentException e) {
@@ -493,6 +563,7 @@ public class KnowledgeController {
     @GetMapping("/file/diff")
     public BaseResponse<VersionDiffVO> diffFileVersions(@RequestParam("fromId") Long fromId,
                                                         @RequestParam("toId") Long toId) {
+        requireViewModelFiles(fromId, toId);
         try {
             return ResultUtils.success(versionDiffService.diff(fromId, toId));
         } catch (IllegalArgumentException e) {
@@ -511,6 +582,7 @@ public class KnowledgeController {
         if (request == null || request.getId() == null) {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "缺少文件 ID");
         }
+        requireManageFiles(List.of(request.getId()), "FILE_META_UPDATE");
         try {
             return ResultUtils.success(kbLifecycleService.updateMeta(request));
         } catch (IllegalArgumentException e) {
@@ -522,10 +594,22 @@ public class KnowledgeController {
     @Operation(summary = "download", description = "文件下载")
     @GetMapping("/download")
     public BaseResponse downloadFiles(@RequestParam("ids") List<Long> ids) {
+        List<AliOssFile> files = aliOssFileService.listByIds(ids);
+        if (files != null && accessControlService != null) {
+            Long userId = BaseContext.getCurrentId();
+            for (AliOssFile file : files) {
+                accessControlService.requireView(userId, file);
+                if (auditService != null) {
+                    auditService.allow(userId, "FILE_DOWNLOAD", "DOC", AccessControlService.docKeyOf(file),
+                            "下载资料「" + file.getFileName() + "」");
+                }
+            }
+        }
         return aliOssFileService.downloadFiles(ids);
     }
 
     @Operation(summary = "rebuildStructured", description = "为已上传的历史文档重建结构化表（从向量分片还原文本并抽取）")
+    @com.henry.rag.annotation.AdminOnly
     @PostMapping("/structured/rebuild")
     public BaseResponse<Map<String, Object>> rebuildStructuredData() {
         return ResultUtils.success(structuredDataService.rebuildAll());
@@ -534,7 +618,14 @@ public class KnowledgeController {
     @Operation(summary = "listStructured", description = "查看已登记的结构化表")
     @GetMapping("/structured/list")
     public BaseResponse<List<StructuredTableMeta>> listStructuredData() {
-        return ResultUtils.success(structuredDataService.listTables(List.of()));
+        List<StructuredTableMeta> tables = structuredDataService.listTables(List.of());
+        if (accessControlService != null) {
+            var scope = accessControlService.resolve(BaseContext.getCurrentId());
+            if (!scope.admin()) {
+                tables = QueryRouter.filterTables(tables, scope.docKeys());
+            }
+        }
+        return ResultUtils.success(tables);
     }
 
     // ==================== 资料生命周期：续期 / 下线 / 到期提醒 ====================
@@ -545,6 +636,7 @@ public class KnowledgeController {
         if (request == null) {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
         }
+        requireManageFiles(request.getIds(), "FILE_RENEW");
         try {
             Date effectiveTo = LifecycleDates.parseDue(request.getEffectiveTo());
             String message = kbLifecycleService.renew(request.getIds(), effectiveTo,
@@ -561,6 +653,7 @@ public class KnowledgeController {
         if (request == null) {
             return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
         }
+        requireManageFiles(request.getIds(), "FILE_OFFLINE");
         try {
             return ResultUtils.success(kbLifecycleService.offline(request.getIds()));
         } catch (IllegalArgumentException e) {

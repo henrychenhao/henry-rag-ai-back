@@ -1,5 +1,6 @@
 package com.henry.rag.controller;
 
+import com.henry.rag.annotation.AdminOnly;
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.common.BaseResponse;
 import com.henry.rag.common.ErrorCode;
@@ -23,6 +24,7 @@ import java.util.List;
  */
 @Tag(name = "EvalController", description = "RAG 效果评估与线上指标接口")
 @Slf4j
+@AdminOnly
 @RestController
 @RequiredArgsConstructor
 @RequestMapping(ApplicationConstant.API_VERSION + "/eval")

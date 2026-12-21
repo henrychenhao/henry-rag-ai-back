@@ -93,15 +93,15 @@ public class ToolCallingService {
      * 规划并执行工具调用。
      *
      * @param question   用户问题
-     * @param scopeFiles 生效的文档范围（文件名，空表示全部）
-     * @param tables     范围内可用的结构化表
-     * @param extraHint  补充说明（如 SQL 失败原因、零召回提示），可为空
+     * @param scopeDocKeys 生效的文档 doc_key 范围（null 表示不限制，空集合表示无授权范围）
+     * @param tables       范围内可用的结构化表
+     * @param extraHint    补充说明（如 SQL 失败原因、零召回提示），可为空
      */
-    public ToolPlanOutcome planAndExecute(String question, List<String> scopeFiles,
+    public ToolPlanOutcome planAndExecute(String question, Set<String> scopeDocKeys,
                                           List<StructuredTableMeta> tables, String extraHint) {
         String q = question == null ? "" : question.strip();
         List<StructuredTableMeta> safeTables = tables == null ? List.of() : tables;
-        List<String> safeScope = scopeFiles == null ? List.of() : scopeFiles;
+        Set<String> safeScope = scopeDocKeys;
 
         List<ToolCallTrace> traces = Collections.synchronizedList(new ArrayList<>());
         List<ExecutionRecord> records = Collections.synchronizedList(new ArrayList<>());
@@ -271,7 +271,7 @@ public class ToolCallingService {
         return returnText;
     }
 
-    private String runSearchTool(String arg, List<String> scopeFiles,
+    private String runSearchTool(String arg, Set<String> scopeDocKeys,
                                  List<ToolCallTrace> traces, List<ExecutionRecord> records,
                                  List<SourceReference> references) {
         String query = arg == null ? "" : arg.strip();
@@ -283,7 +283,7 @@ public class ToolCallingService {
             addRecord(traces, records, trace, "错误：" + err);
             return "知识库检索失败：" + err + "。请提供检索问题或关键词。";
         }
-        List<Document> docs = searchVector(query, scopeFiles);
+        List<Document> docs = searchVector(query, scopeDocKeys);
         List<String> sources = collectSources(docs);
         String context = formatContext(docs, references);
         ToolCallTrace trace = ToolCallTrace.builder()
@@ -299,8 +299,11 @@ public class ToolCallingService {
         return clipped;
     }
 
-    private List<Document> searchVector(String query, List<String> scopeFiles) {
-        String filter = ScopeFilterBuilder.build(scopeFiles);
+    private List<Document> searchVector(String query, Set<String> scopeDocKeys) {
+        if (scopeDocKeys != null && scopeDocKeys.isEmpty()) {
+            return List.of();
+        }
+        String filter = ScopeFilterBuilder.buildByDocKeys(scopeDocKeys);
         // 剔除已下线/已过期资料的分片，再做空结果判定，避免旧版或过期资料进入工具结果
         List<Document> docs = docLifecycleGuard.keepActive(doSearch(query, filter, SEARCH_THRESHOLD));
         if (docs.isEmpty() && filter != null) {
@@ -308,7 +311,7 @@ public class ToolCallingService {
             docs = docLifecycleGuard.keepActive(doSearch(query, filter, 0.0));
         }
         // 与向量问答一致：召回候选全部进入混合融合与精排，精排后再按精排分数裁剪
-        List<Document> merged = hybridRetriever.merge(query, scopeFiles, dedupe(docs));
+        List<Document> merged = hybridRetriever.merge(query, scopeDocKeys, dedupe(docs));
         // 与向量问答一致：精排裁剪后展开为父分片上下文
         return ParentContextExpander.expand(
                 RelevanceFilter.filterAfterRerank(documentReranker.rerank(query, merged)));

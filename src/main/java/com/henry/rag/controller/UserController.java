@@ -2,6 +2,9 @@ package com.henry.rag.controller;
 
 import com.henry.rag.common.ApplicationConstant;
 import com.henry.rag.common.BaseResponse;
+import com.henry.rag.access.AccessControlService;
+import com.henry.rag.access.AuditService;
+import com.henry.rag.annotation.AdminOnly;
 import com.henry.rag.common.PageResult;
 import com.henry.rag.common.ResultUtils;
 import com.henry.rag.constant.JwtClaimsConstant;
@@ -41,6 +44,10 @@ public class UserController {
     private UserService userService;
     @Autowired
     private JwtProperties jwtProperties;
+    @Autowired
+    private AccessControlService accessControlService;
+    @Autowired
+    private AuditService auditService;
 
 
     /**
@@ -103,12 +110,16 @@ public class UserController {
                 jwtProperties.getUserTtl(),
                 claims);
 
+        boolean admin = accessControlService.isAdmin(user.getId().longValue());
         UserLoginVO userLoginVO = UserLoginVO.builder()
                 .id(user.getId())
                 .userName(user.getUserName())
                 .name(user.getName())
                 .token(token)
+                .roles(accessControlService.roleCodesOf(user.getId().longValue()))
+                .isAdmin(admin)
                 .build();
+        auditService.allow(user.getId().longValue(), "LOGIN", "USER", String.valueOf(user.getId()), "登录成功");
 
         return ResultUtils.success(userLoginVO);
     }
@@ -129,6 +140,7 @@ public class UserController {
      * @param userDTO
      * @return
      */
+    @AdminOnly
     @PostMapping("/addUser")
     @Operation(summary = "logout",description = "新增user")
     public BaseResponse save(@RequestBody UserDTO userDTO){
@@ -142,6 +154,7 @@ public class UserController {
      * @param userPageQueryDTO
      * @return
      */
+    @AdminOnly
     @GetMapping("/page")
     @Operation(summary = "page",description = "user分页查询")
     public BaseResponse<PageResult> page(UserPageQueryDTO userPageQueryDTO){
@@ -156,6 +169,7 @@ public class UserController {
      * @param id
      * @return
      */
+    @AdminOnly
     @PostMapping("/status/{status}")
     @Operation(summary = "status",description = "启用禁用账号")
     public BaseResponse startOrStop(@PathVariable("status") Integer status, @RequestParam("id") Integer id){
@@ -169,6 +183,7 @@ public class UserController {
      * @param id
      * @return
      */
+    @AdminOnly
     @GetMapping("/{id}")
     @Operation(summary = "info",description = "根据id查询user信息")
     public BaseResponse<User> getById(@PathVariable("id") Long id){
@@ -181,6 +196,7 @@ public class UserController {
      * @param user
      * @return
      */
+    @AdminOnly
     @PutMapping("/update")
     @Operation(summary = "info",description = "编辑user信息")
     public BaseResponse update(@RequestBody User user){

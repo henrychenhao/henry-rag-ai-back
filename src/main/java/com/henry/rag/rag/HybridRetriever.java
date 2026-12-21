@@ -6,6 +6,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * 混合检索入口：向量候选 + 关键词候选 → RRF 融合，再由精排模型统一打分。
@@ -41,11 +42,11 @@ public class HybridRetriever {
      * 在已过滤的向量候选基础上补充关键词命中并融合。
      *
      * @param query      用户问题
-     * @param scopeFiles 限定的文件名集合（为空表示全库）
+     * @param scopeDocKeys 限定范围的逻辑文档 doc_key 集合（null 表示不限范围，空集合表示无授权范围）
      * @param vectorDocs 已通过时效与相关性过滤的向量候选
      * @return 融合后的候选列表；未启用或关键词无命中时原样返回向量候选
      */
-    public List<Document> merge(String query, List<String> scopeFiles, List<Document> vectorDocs) {
+    public List<Document> merge(String query, Set<String> scopeDocKeys, List<Document> vectorDocs) {
         List<Document> vectors = vectorDocs == null ? List.of() : vectorDocs;
         if (!enabled || query == null || query.isBlank()) {
             return vectors;
@@ -53,7 +54,7 @@ public class HybridRetriever {
         List<Document> keywords = List.of();
         try {
             keywords = docLifecycleGuard.keepActive(
-                    keywordRetriever.search(query, scopeFiles, keywordTopK, minCoverage));
+                    keywordRetriever.search(query, scopeDocKeys, keywordTopK, minCoverage));
         } catch (Exception e) {
             log.warn("关键词检索失败，仅使用向量结果: {}", e.getMessage());
         }

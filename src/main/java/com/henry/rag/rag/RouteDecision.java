@@ -7,6 +7,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * 查询路由决策结果
@@ -23,6 +24,12 @@ public class RouteDecision {
 
     /** 范围来源：selected（显式勾选）/ auto（按问题自动定位）/ all（全部） */
     private String scopeSource;
+
+    /**
+     * 生效的文档 doc_key 范围（检索/结构化过滤真正使用的范围）：
+     * null 表示不限制（管理员未限定范围或系统内部调用）；空集合表示无任何授权文档。
+     */
+    private Set<String> scopeDocKeys;
 
     /** 路由原因（展示给使用人） */
     private String reason;

@@ -5,6 +5,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.List;
+
 /**
  * @Title: UserLoginVo
  * @Author Henry
@@ -26,4 +28,10 @@ public class UserLoginVO {
     private String name;
 
     private String token;
+
+    /** 角色编码列表（ADMIN 表示超级管理员） */
+    private List<String> roles;
+
+    /** 是否超级管理员 */
+    private Boolean isAdmin;
 }

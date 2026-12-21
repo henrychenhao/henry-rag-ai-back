@@ -1,5 +1,6 @@
 package com.henry.rag.controller;
 
+import com.henry.rag.annotation.AdminOnly;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -22,6 +23,7 @@ import org.springframework.web.bind.annotation.*;
  */
 @Tag(name = "LogInfoController", description = "日志控制器")
 @Slf4j
+@AdminOnly
 @RestController
 @RequestMapping(ApplicationConstant.API_VERSION + "/log")
 public class LogInfoController {
