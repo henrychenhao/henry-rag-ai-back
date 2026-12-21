@@ -34,13 +34,27 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class QueryRouter {
 
-    /** 结构化查询意图：计数、求和、筛选、排序、名单等可由 SQL 精确回答的问题 */
+    /** 结构化查询意图（强信号）：计数、求和、筛选、排序等可由 SQL 精确回答的问题 */
     static final Pattern STRUCTURED_INTENT = Pattern.compile(
             "(多少(个|名|人|位|条|项|次|班|间|岁|年|分|元)?|几名|几个|几人|几班|几次|几条|几项|"
                     + "总数|总计|合计|总共|一共|累计|人数|数量|总和|"
                     + "统计|汇总|平均|均值|最高|最低|最大|最小|最多|最少|排名|排序|前\\d+名?|第[一二三四五六七八九十\\d]+名|"
-                    + "占比|比例|分布|每个.{0,4}班|各班|每班|"
-                    + "有哪些人|都有谁|都有哪些人|名单|列出.{0,8}(人|学生|名单))");
+                    + "占比|比例|分布|每个.{0,4}班|各班|每班)");
+
+    /**
+     * 结构化查询意图（弱信号）：「名单」「有哪些人」这类词在制度类文本里同样常见
+     * （如「把客户名单交给别的公司会怎么样」），单独命中时需排除文本问答特征才走 SQL，
+     * 否则会把文档问答误判成结构化查询。
+     */
+    static final Pattern WEAK_STRUCTURED_INTENT = Pattern.compile(
+            "(有哪些人|都有谁|都有哪些人|名单|列出.{0,8}(人|学生|名单))");
+
+    /** 文本 / 制度 / 处置类问答特征：命中说明问的是文档里的规定或后果，结构化信号不再触发 SQL */
+    static final Pattern TEXT_QA_INTENT = Pattern.compile(
+            "(规定|制度|办法|流程|要求|规范|细则|条例|政策|准则|标准|"
+                    + "怎么|怎样|如何|为什么|为啥|什么|是否|能否|可否|可不可以|吗|"
+                    + "处理|处罚|处分|罚款|罚|扣|辞退|开除|奖励|违规|违纪|"
+                    + "透露|泄露|泄密|保密|允许|禁止|不得)");
 
     /** 总结 / 全量归纳意图：需要覆盖全部内容而非 Top-K 单点事实 */
     static final Pattern SUMMARY_INTENT = Pattern.compile(
@@ -188,8 +202,14 @@ public class QueryRouter {
     }
 
     static boolean isStructuredIntent(String question) {
-        return question != null && !question.isBlank()
-                && STRUCTURED_INTENT.matcher(question).find();
+        if (question == null || question.isBlank()) {
+            return false;
+        }
+        boolean matched = STRUCTURED_INTENT.matcher(question).find()
+                || WEAK_STRUCTURED_INTENT.matcher(question).find();
+        // 制度 / 处置类文本问答（如「迟到罚款多少钱」「把客户名单交出去会怎么样」）优先走文档检索，
+        // 即使带了「多少 / 名单」也不进 SQL，避免拿统计问句去查结构化表再兜底
+        return matched && !TEXT_QA_INTENT.matcher(question).find();
     }
 
     static boolean isSummaryIntent(String question) {

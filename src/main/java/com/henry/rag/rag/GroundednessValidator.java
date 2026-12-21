@@ -229,6 +229,10 @@ public class GroundednessValidator {
             if (claim == null || claim.isBlank()) {
                 continue;
             }
+            if (GroundingRules.isRefusal(claim)) {
+                // 「未找到相关信息」这类拒答话术本身不含资料事实，模型将其标为「资料未提及」属于误报
+                continue;
+            }
             String reason = item.getString("reason");
             if (!hasValidGapReason(reason)) {
                 // 理由不符合「资料未提及/矛盾/超出范围」三类，视为模型误报，不展示给用户

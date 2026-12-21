@@ -24,6 +24,25 @@ class QueryRouterTest {
     }
 
     @Test
+    void weakSignalDoesNotOverrideTextQaIntent() {
+        // 「名单」出现在制度/处置类问题里时不应当成结构化查询
+        assertFalse(QueryRouter.isStructuredIntent("如果把客户名单交给别的公司会怎么样？"));
+        assertFalse(QueryRouter.isStructuredIntent("客户名单能对外透露吗"));
+        assertFalse(QueryRouter.isStructuredIntent("工作期间把员工名单发出去会受什么处罚"));
+        // 真正查名单数据时仍走结构化查询
+        assertTrue(QueryRouter.isStructuredIntent("一（1）班学生名单"));
+        assertTrue(QueryRouter.isStructuredIntent("列出所有学生的名单"));
+        assertTrue(QueryRouter.isStructuredIntent("一（1）班有哪些人"));
+        // 带「多少」但属于制度/处置类文本问答的，也不进 SQL
+        assertFalse(QueryRouter.isStructuredIntent("迟到一次罚款多少元"));
+        assertFalse(QueryRouter.isStructuredIntent("公司规定迟到罚款多少钱"));
+        assertFalse(QueryRouter.isStructuredIntent("出差住宿标准是多少？"));
+        // 真正的数据统计类问题即使提及「请假」等数据对象也应走 SQL
+        assertTrue(QueryRouter.isStructuredIntent("一年级有多少人请假"));
+        assertTrue(QueryRouter.isStructuredIntent("迟到一次多少钱的数据统计口径"));
+    }
+
+    @Test
     void summaryIntentDetectsGlobalSummaryQuestions() {
         assertTrue(QueryRouter.isSummaryIntent("总结企业办公室规章制度的主要内容"));
         assertTrue(QueryRouter.isSummaryIntent("帮我梳理所有规定"));

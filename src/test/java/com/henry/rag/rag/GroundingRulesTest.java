@@ -99,6 +99,16 @@ class GroundingRulesTest {
     }
 
     @Test
+    void refusalSentencesDoNotRequireCitation() {
+        SourceReference r1 = ref(1, "员工迟到 30 分钟以内扣款 50 元，超过 3 次按旷工处理。");
+
+        assertTrue(GroundingRules.check("知识库中未找到相关信息。", List.of(r1)).isEmpty());
+        assertTrue(GroundingRules.check("在所选文档中未检索到与年假相关的规定。", List.of(r1)).isEmpty());
+        // 真正的结论句仍要求引用
+        assertFalse(GroundingRules.check("员工迟到 30 分钟以内扣款 50 元。", List.of(r1)).isEmpty());
+    }
+
+    @Test
     void normalizesFullWidthAndDecimalTokens() {
         assertEquals(List.of("50.5", "30"), GroundingRules.extractNumbers("比例为 50．50％[1]，共 30 人[1]"));
         assertTrue(GroundingRules.containsNumberToken(

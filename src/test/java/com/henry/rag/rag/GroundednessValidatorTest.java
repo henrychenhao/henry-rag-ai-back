@@ -90,6 +90,31 @@ class GroundednessValidatorTest {
     }
 
     @Test
+    void dropsLlmClaimOnRefusalSentence() {
+        String raw = """
+                {"unsupported":[
+                  {"claim":"在所选文档中未找到相关信息。","reason":"资料未提及","sources":[]},
+                  {"claim":"迟到可免罚","reason":"资料未提及免罚情形","sources":[1]}
+                ]}
+                """;
+
+        List<GroundingIssue> issues = GroundednessValidator.parseLlmIssues(raw);
+
+        assertEquals(1, issues.size());
+        assertEquals("迟到可免罚", issues.get(0).getSentence());
+    }
+
+    @Test
+    void refusalAnswerPassesValidation() {
+        GroundednessValidator validator = new GroundednessValidator(null, true, false, 2000);
+        GroundingResult result = validator.validate("员工结婚可以请婚假吗？",
+                "在所选文档中未找到相关信息。", List.of(ref(1, "员工迟到 30 分钟以内扣款 50 元。")));
+
+        assertEquals(GroundingResult.STATUS_PASS, result.getStatus());
+        assertEquals(0, result.getUncitedIssueCount());
+    }
+
+    @Test
     void rejectsNonJsonLlmOutput() {
         assertThrows(IllegalStateException.class,
                 () -> GroundednessValidator.parseLlmIssues("抱歉，我无法判断"));

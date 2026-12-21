@@ -34,6 +34,11 @@ public final class GroundingRules {
     private static final Pattern THOUSAND_SEP = Pattern.compile("(?<=\\d),(?=\\d{3}(?!\\d))");
     private static final Pattern TRANSITION_PREFIX = Pattern.compile(
             "^(您好|你好|感谢|希望|综上|总之|以上|如需|如您|如果您|建议|温馨提示|请注意)");
+    /** 拒答 / 无信息话术：本身不含资料事实，不要求标注 [n] */
+    private static final Pattern REFUSAL_SENTENCE = Pattern.compile(
+            "(未找到(相关|该|此)?(信息|内容|资料|数据)|没有找到(相关|该|此)?(信息|内容|资料|数据)|"
+                    + "未检索到|没有检索到|未查询到|没有查到|查不到|无法回答|无法确认|"
+                    + "知识库中?(暂)?未|资料中?(并)?没有|没有提到|未提及|未涉及|不包含(相关|该)?(信息|内容|资料))");
 
     private GroundingRules() {
     }
@@ -92,9 +97,10 @@ public final class GroundingRules {
                     }
                 }
             }
-            // 2) 引用覆盖：实质性的结论句必须有引用编号
+            // 2) 引用覆盖：实质性的结论句必须有引用编号；拒答 / 无信息话术不含资料事实，豁免
             if (requireCitations && citationCount < MAX_ISSUES_PER_TYPE
-                    && isSubstantive(sentence) && cited.isEmpty()) {
+                    && isSubstantive(sentence) && cited.isEmpty()
+                    && !isRefusal(sentence)) {
                 issues.add(GroundingIssue.builder()
                         .type(GroundingIssue.TYPE_CITATION)
                         .sentence(truncate(sentence, 100))
@@ -247,6 +253,13 @@ public final class GroundingRules {
         }
         boolean hasNumber = !extractNumbers(s).isEmpty();
         return !(TRANSITION_PREFIX.matcher(plain).find() && !hasNumber);
+    }
+
+    /**
+     * 是否为拒答 / 无信息话术（如「知识库中未找到相关信息」），这类句子不含资料事实，无需标注来源。
+     */
+    static boolean isRefusal(String sentence) {
+        return sentence != null && REFUSAL_SENTENCE.matcher(sentence).find();
     }
 
     private static List<Integer> validCitations(String sentence, Map<Integer, SourceReference> refMap) {
