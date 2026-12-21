@@ -41,6 +41,10 @@ public class EvalCaseResultVO {
     private String groundingStatus;
     /** 生成后校验问题数 */
     private Integer groundingIssues;
+    /** 无依据内容问题数（数字不一致 + 语义无支撑；不含仅缺引用的问题） */
+    private Integer unsupportedCount;
+    /** 回答是否带有效 [n] 引用（可回答用例才有值） */
+    private Boolean citationCovered;
     /** 回答耗时（毫秒） */
     private Long latencyMs;
     /** 回答摘要 */

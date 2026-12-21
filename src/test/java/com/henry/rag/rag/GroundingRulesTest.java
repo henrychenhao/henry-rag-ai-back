@@ -81,6 +81,24 @@ class GroundingRulesTest {
     }
 
     @Test
+    void treatsFullWidthListMarkerAsListNumber() {
+        // （1）（2）等全角序号不应被当成回答里的数字，更不应报「数字无依据」
+        assertFalse(GroundingRules.extractNumbers("（1）完成公司工作任务，取得显著成绩").contains("1"));
+        assertEquals(List.of("50"), GroundingRules.extractNumbers("（2）发现一次罚款50元"));
+    }
+
+    @Test
+    void canDisableCitationRequirementForStructuredAnswers() {
+        SourceReference r1 = ref(1, "员工迟到 30 分钟以内扣款 50 元。");
+
+        List<GroundingIssue> strict = GroundingRules.check("迟到 30 分钟以内扣款 50 元。", List.of(r1), true);
+        List<GroundingIssue> lenient = GroundingRules.check("迟到 30 分钟以内扣款 50 元。", List.of(r1), false);
+
+        assertTrue(strict.stream().anyMatch(i -> GroundingIssue.TYPE_CITATION.equals(i.getType())));
+        assertTrue(lenient.isEmpty());
+    }
+
+    @Test
     void normalizesFullWidthAndDecimalTokens() {
         assertEquals(List.of("50.5", "30"), GroundingRules.extractNumbers("比例为 50．50％[1]，共 30 人[1]"));
         assertTrue(GroundingRules.containsNumberToken(

@@ -27,7 +27,9 @@ public final class GroundingRules {
     private static final Pattern CITATION = Pattern.compile("\\[(\\d{1,2})\\](?!\\()");
     private static final Pattern NUMBER = Pattern.compile("\\d+(?:\\.\\d+)?");
     private static final Pattern MD_LINK = Pattern.compile("!?\\[([^\\]]*)]\\([^)]*\\)");
-    private static final Pattern LIST_MARKER = Pattern.compile("^\\s*(?:\\d{1,2}[.、)](?!\\d)\\s*|[-*+]\\s+)");
+    /** 识别行首序号：1. / 1、/ 1) / （1） / 全角 1） 等，以及无序列表符号 */
+    private static final Pattern LIST_MARKER = Pattern.compile(
+            "^\\s*(?:[（(]?\\d{1,2}[)）.．、）](?!\\d)\\s*|[-*+]\\s+)");
     private static final Pattern HEADING = Pattern.compile("^\\s*#{1,6}\\s+");
     private static final Pattern THOUSAND_SEP = Pattern.compile("(?<=\\d),(?=\\d{3}(?!\\d))");
     private static final Pattern TRANSITION_PREFIX = Pattern.compile(
@@ -37,9 +39,19 @@ public final class GroundingRules {
     }
 
     /**
-     * 对一条完整回答做规则校验。
+     * 对一条完整回答做规则校验（默认要求实质结论句标注引用）。
      */
     public static List<GroundingIssue> check(String answer, List<SourceReference> references) {
+        return check(answer, references, true);
+    }
+
+    /**
+     * 对一条完整回答做规则校验。
+     *
+     * @param requireCitations 是否要求实质结论句标注 [n]；结构化查询等以数据表为主的回答可关闭引用覆盖检查
+     */
+    public static List<GroundingIssue> check(String answer, List<SourceReference> references,
+                                             boolean requireCitations) {
         List<GroundingIssue> issues = new ArrayList<>();
         if (answer == null || answer.isBlank() || references == null || references.isEmpty()) {
             return issues;
@@ -81,7 +93,7 @@ public final class GroundingRules {
                 }
             }
             // 2) 引用覆盖：实质性的结论句必须有引用编号
-            if (citationCount < MAX_ISSUES_PER_TYPE
+            if (requireCitations && citationCount < MAX_ISSUES_PER_TYPE
                     && isSubstantive(sentence) && cited.isEmpty()) {
                 issues.add(GroundingIssue.builder()
                         .type(GroundingIssue.TYPE_CITATION)
@@ -130,6 +142,21 @@ public final class GroundingRules {
             }
         }
         return result;
+    }
+
+    /**
+     * 句子中是否存在落在有效来源编号集合内的 [n]。
+     */
+    static boolean hasValidCitation(String sentence, Set<Integer> validIndexes) {
+        if (sentence == null || sentence.isEmpty() || validIndexes == null || validIndexes.isEmpty()) {
+            return false;
+        }
+        for (Integer n : citedIndexes(sentence)) {
+            if (validIndexes.contains(n)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

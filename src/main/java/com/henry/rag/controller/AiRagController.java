@@ -115,6 +115,11 @@ public class AiRagController {
                     if ("message".equals(event.event()) && event.data() != null) {
                         answerCollector.append(event.data());
                     }
+                    if ("revision".equals(event.event()) && event.data() != null) {
+                        // 生成后补齐了行内引用：以修订后的全文覆盖已流式输出的内容
+                        answerCollector.setLength(0);
+                        answerCollector.append(event.data());
+                    }
                 })
                 .doFinally(signal -> {
                     String answer = answerCollector.toString();

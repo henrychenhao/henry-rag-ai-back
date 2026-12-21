@@ -89,6 +89,14 @@ public class GroundednessValidator {
      * @param references 本轮实际提供给模型的引用资料
      */
     public GroundingResult validate(String question, String answer, List<SourceReference> references) {
+        return validate(question, answer, references, true);
+    }
+
+    /**
+     * 校验一条完整回答，可关闭引用覆盖检查（如以数据表为主的回答）。
+     */
+    public GroundingResult validate(String question, String answer, List<SourceReference> references,
+                                    boolean requireCitations) {
         if (!enabled) {
             return GroundingResult.skipped();
         }
@@ -97,7 +105,7 @@ public class GroundednessValidator {
             return GroundingResult.skipped();
         }
 
-        List<GroundingIssue> issues = new ArrayList<>(GroundingRules.check(answer, refs));
+        List<GroundingIssue> issues = new ArrayList<>(GroundingRules.check(answer, refs, requireCitations));
         boolean llmChecked = false;
         if (llmEnabled && chatClient != null) {
             LlmOutcome outcome = verifyClaims(question, answer, refs);

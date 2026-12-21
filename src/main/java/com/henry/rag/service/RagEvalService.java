@@ -106,6 +106,7 @@ public class RagEvalService {
                       `source_recall` DOUBLE NULL,
                       `context_precision` DOUBLE NULL,
                       `faithfulness` DOUBLE NULL,
+                      `citation_coverage` DOUBLE NULL,
                       `refusal_accuracy` DOUBLE NULL,
                       `keyword_hit_rate` DOUBLE NULL,
                       `avg_latency_ms` DOUBLE NULL,
@@ -118,6 +119,13 @@ public class RagEvalService {
                       KEY `idx_eval_run_time` (`create_time`)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='RAG 评估运行记录'
                     """);
+            // 兼容已建好的旧表：新增引用覆盖率列（已存在时忽略报错）
+            try {
+                jdbcTemplate.execute("ALTER TABLE `kb_eval_run` ADD COLUMN `citation_coverage` DOUBLE NULL "
+                        + "COMMENT '引用覆盖率' AFTER `faithfulness`");
+            } catch (Exception ignore) {
+                // 列已存在
+            }
         } catch (Exception e) {
             log.warn("初始化评估表失败（效果评估暂不可用）: {}", e.getMessage());
         }
@@ -333,6 +341,7 @@ public class RagEvalService {
                     .sourceRecall(metrics.sourceRecall)
                     .contextPrecision(metrics.contextPrecision)
                     .faithfulness(metrics.faithfulness)
+                    .citationCoverage(metrics.citationCoverage)
                     .refusalAccuracy(metrics.refusalAccuracy)
                     .keywordHitRate(metrics.keywordHitRate)
                     .avgLatencyMs(metrics.avgLatencyMs)
@@ -340,9 +349,9 @@ public class RagEvalService {
                     .finishTime(new Date())
                     .build();
             evalRunMapper.updateById(update);
-            log.info("评估运行 {} 完成：{} 题，召回率={}，上下文精度={}，忠实度={}，拒答准确率={}，要点命中率={}",
+            log.info("评估运行 {} 完成：{} 题，召回率={}，上下文精度={}，忠实度={}，引用覆盖率={}，拒答准确率={}，要点命中率={}",
                     runId, results.size(), metrics.sourceRecall, metrics.contextPrecision,
-                    metrics.faithfulness, metrics.refusalAccuracy, metrics.keywordHitRate);
+                    metrics.faithfulness, metrics.citationCoverage, metrics.refusalAccuracy, metrics.keywordHitRate);
         } catch (Exception e) {
             log.error("评估运行 {} 失败", runId, e);
             EvalRun update = EvalRun.builder()
@@ -384,6 +393,10 @@ public class RagEvalService {
                         } else if ("grounding".equals(event.event()) && event.data() != null) {
                             groundingRef.set(event.data());
                         } else if ("message".equals(event.event()) && event.data() != null) {
+                            answer.append(event.data());
+                        } else if ("revision".equals(event.event()) && event.data() != null) {
+                            // 引用补齐后下发的修订全文覆盖流式内容，后续指标与校验都基于修订文本
+                            answer.setLength(0);
                             answer.append(event.data());
                         }
                     })
@@ -465,12 +478,31 @@ public class RagEvalService {
 
         String groundingStatus = null;
         Integer groundingIssues = null;
+        Integer unsupportedCount = null;
         JSONObject grounding = parseObject(groundingRef.get());
         if (grounding != null) {
             groundingStatus = grounding.getString("status");
             JSONArray issues = grounding.getJSONArray("issues");
             groundingIssues = issues == null ? 0 : issues.size();
+            Integer numeric = grounding.getInteger("numericIssueCount");
+            Integer claim = grounding.getInteger("claimIssueCount");
+            if (numeric != null || claim != null) {
+                unsupportedCount = (numeric == null ? 0 : numeric) + (claim == null ? 0 : claim);
+            } else if (issues != null) {
+                // 兼容旧结果：从 issues 明细按类型统计无依据问题（引用缺失不计入）
+                int count = 0;
+                for (int i = 0; i < issues.size(); i++) {
+                    JSONObject issue = issues.getJSONObject(i);
+                    String type = issue == null ? null : issue.getString("type");
+                    if ("NUMBER".equals(type) || "CLAIM".equals(type)) {
+                        count++;
+                    }
+                }
+                unsupportedCount = count;
+            }
         }
+        // 引用覆盖率只看可回答用例的最终回答（已包含程序化补齐结果）是否带有效 [n]
+        Boolean citationCovered = unanswerable ? null : EvalMetrics.hasCitation(finalAnswer);
 
         return EvalCaseResultVO.builder()
                 .caseId(c.getId())
@@ -489,6 +521,8 @@ public class RagEvalService {
                 .refused(refused)
                 .groundingStatus(groundingStatus)
                 .groundingIssues(groundingIssues)
+                .unsupportedCount(unsupportedCount)
+                .citationCovered(citationCovered)
                 .latencyMs(latency)
                 .answerPreview(truncate(finalAnswer == null ? "" : finalAnswer.strip(), 500))
                 .error(error)
@@ -500,6 +534,7 @@ public class RagEvalService {
         List<Double> precisions = new ArrayList<>();
         List<Double> keywordRates = new ArrayList<>();
         List<Double> faithfulness = new ArrayList<>();
+        List<Double> citationCoverage = new ArrayList<>();
         long refusalCorrect = 0;
         long latencies = 0;
         long latencyCount = 0;
@@ -517,11 +552,19 @@ public class RagEvalService {
                 keywordRates.add(r.getKeywordHitRate());
             }
             if (!r.isUnanswerable() && r.getGroundingStatus() != null) {
-                if ("PASS".equalsIgnoreCase(r.getGroundingStatus())) {
+                String status = r.getGroundingStatus();
+                if ("PASS".equalsIgnoreCase(status)) {
                     faithfulness.add(1.0);
-                } else if ("WARN".equalsIgnoreCase(r.getGroundingStatus())) {
-                    faithfulness.add(0.0);
+                } else if ("WARN".equalsIgnoreCase(status)) {
+                    // 忠实度只看「有没有无依据内容」：仅缺引用（无数字/语义问题）不算幻觉，记 1.0；
+                    // 旧结果没有 unsupportedCount，退回按 WARN 记 0.0
+                    boolean citationOnly = r.getUnsupportedCount() != null && r.getUnsupportedCount() == 0;
+                    faithfulness.add(citationOnly ? 1.0 : 0.0);
                 }
+            }
+            // 引用覆盖率：可回答用例的最终回答是否带有效 [n]（不依赖校验是否触发）
+            if (!r.isUnanswerable() && r.getCitationCovered() != null) {
+                citationCoverage.add(Boolean.TRUE.equals(r.getCitationCovered()) ? 1.0 : 0.0);
             }
             if (Boolean.TRUE.equals(r.getRefusalCorrect())) {
                 refusalCorrect++;
@@ -535,6 +578,7 @@ public class RagEvalService {
                 avg(recalls),
                 avg(precisions),
                 avg(faithfulness),
+                avg(citationCoverage),
                 results.isEmpty() ? null : round((double) refusalCorrect / results.size()),
                 avg(keywordRates),
                 latencyCount == 0 ? null : round((double) latencies / latencyCount));
@@ -613,6 +657,7 @@ public class RagEvalService {
                 .sourceRecall(run.getSourceRecall())
                 .contextPrecision(run.getContextPrecision())
                 .faithfulness(run.getFaithfulness())
+                .citationCoverage(run.getCitationCoverage())
                 .refusalAccuracy(run.getRefusalAccuracy())
                 .keywordHitRate(run.getKeywordHitRate())
                 .avgLatencyMs(run.getAvgLatencyMs())
@@ -672,6 +717,7 @@ public class RagEvalService {
 
     /** 汇总指标 */
     record Metrics(Double sourceRecall, Double contextPrecision, Double faithfulness,
-                   Double refusalAccuracy, Double keywordHitRate, Double avgLatencyMs) {
+                   Double citationCoverage, Double refusalAccuracy, Double keywordHitRate,
+                   Double avgLatencyMs) {
     }
 }

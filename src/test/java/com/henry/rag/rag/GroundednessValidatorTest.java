@@ -50,6 +50,23 @@ class GroundednessValidatorTest {
     }
 
     @Test
+    void citationOnlyWarnCanBeIgnoredWhenCitationsNotRequired() {
+        GroundednessValidator validator = new GroundednessValidator(null, true, false, 2000);
+        List<SourceReference> refs = List.of(ref(1, "员工迟到 30 分钟以内扣款 50 元。"));
+
+        GroundingResult strict = validator.validate("迟到怎么处理",
+                "员工迟到 30 分钟以内扣款 50 元。", refs, true);
+        GroundingResult lenient = validator.validate("迟到怎么处理",
+                "员工迟到 30 分钟以内扣款 50 元。", refs, false);
+
+        assertEquals(GroundingResult.STATUS_WARN, strict.getStatus());
+        assertEquals(1, strict.getUncitedIssueCount());
+        assertEquals(0, strict.getNumericIssueCount());
+        assertEquals(GroundingResult.STATUS_PASS, lenient.getStatus());
+        assertEquals(0, lenient.getUncitedIssueCount());
+    }
+
+    @Test
     void skipsWhenDisabled() {
         GroundednessValidator validator = new GroundednessValidator(null, false, true, 2000);
         GroundingResult result = validator.validate("问题", "回答内容", List.of(ref(1, "回答内容")));

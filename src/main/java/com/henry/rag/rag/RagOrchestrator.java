@@ -81,7 +81,9 @@ public class RagOrchestrator {
             1. 只使用资料中的信息作答，资料中没有的内容如实说明「知识库中未找到相关信息」，不要编造；
             2. 涉及数字、名单、班级等事实时逐条核对资料，避免遗漏或张冠李戴；
             3. 回答简洁、专业、直接，使用中文，不使用表情符号；
-            4. 引用资料时，在相应结论句末标注资料编号，格式为 [n]（n 为【资料 n】的编号，如 [1]、[2]，多个来源写 [1][3]）；每个事实结论句都应至少标注一个有效编号；只在关键结论句标注，同一段连续内容不要反复标注；编号只能取【资料 n】中的 n，不要把金额、人数、年份等数字当作引用编号（例如「罚款5元」不能写成 [5]）；不要另起一行写「来源：文件名」或罗列来源清单，系统会自动按 [n] 展示引用来源；不得标注「MEMORY」；若未找到相关信息则不要标注 [n]；
+            4. 引用资料时，在相应结论句末标注资料编号，格式为 [n]（n 为【资料 n】的编号，如 [1]、[2]，多个来源写 [1][3]）；每个事实结论句都应至少标注一个有效编号；分号隔开的每个分句、列表的每一项也要各自在句号/分号之前标注 [n]；禁止只在整段末尾标一个编号而让前面的结论句没有引用；编号只能取【资料 n】中的 n，不要把金额、人数、年份等数字当作引用编号（例如「罚款5元」不能写成 [5]）；不要另起一行写「来源：文件名」或罗列来源清单，系统会自动按 [n] 展示引用来源；不得标注「MEMORY」；若未找到相关信息则不要标注 [n]；
+            正确示例：迟到、早退一次罚款5元[1]；工作时间做私活一次罚款50元，劝解不听者作辞退处理[1]。
+            错误示例（禁止）：迟到、早退一次罚款5元；工作时间做私活一次罚款50元，劝解不听者作辞退处理。[1]
             5. 【知识库资料】是本轮唯一可信依据，优先级高于历史对话；历史对话中的先前回答可能来自其他文档或旧范围，严禁复述或套用其结论、数字、名单与来源；
             6. 若本轮资料没有包含回答问题所需的信息（例如所选文档并非该主题），直接回答「在所选文档中未找到相关信息」，也不要标注 [n]；不要根据历史对话或常识推测作答。
             今天的日期：%s
@@ -117,7 +119,7 @@ public class RagOrchestrator {
             1. 只使用工具结果中的信息作答；工具结果为空或失败时如实说明「知识库中未找到相关信息」，不要编造；
             2. 数字、名单、统计结果必须与工具结果完全一致，不得改动、遗漏或编造；
             3. 回答简洁、专业、直接，使用中文，不使用表情符号；
-            4. 引用具体资料片段或结构化查询结果时，在相应结论句末标注来源编号对照清单中的编号 [n]（清单仅供你查找编号，不要在回答中输出或复述清单标题与内容）；每个事实结论句都应至少标注一个有效编号；不要另起一行写「来源：文件名」或罗列来源清单，系统会自动按 [n] 展示引用来源；不得标注「MEMORY」；若未找到相关信息则不要标注 [n]；
+            4. 引用具体资料片段或结构化查询结果时，在相应结论句末标注来源编号对照清单中的编号 [n]（清单仅供你查找编号，不要在回答中输出或复述清单标题与内容）；每个事实结论句都应至少标注一个有效编号；分号隔开的每个分句、列表每一项也要各自在句号/分号前标注 [n]，不要只在段末标一次；不要另起一行写「来源：文件名」或罗列来源清单，系统会自动按 [n] 展示引用来源；不得标注「MEMORY」；若未找到相关信息则不要标注 [n]；
             5. 只依据下面的工具结果作答，不要复述历史对话中的旧结论；
             6. 不要输出 SQL 语句本身（界面会单独展示），只给出自然语言结论。
             今天的日期：%s
@@ -504,7 +506,7 @@ public class RagOrchestrator {
                             .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                             .stream()
                             .content();
-                    return citedTokenStream(content, references.size())
+                    return validatedTokenStream(content, references.size(), question, references)
                             .onErrorResume(e -> {
                                 log.error("Map-Reduce 汇总生成失败", e);
                                 return Flux.just(tokenEvent("\n\n（汇总回答生成时出现异常，请稍后重试）"));
@@ -757,13 +759,16 @@ public class RagOrchestrator {
         String system = withCitationGuard(
                 TOOL_ANSWER_SYSTEM_TEMPLATE.formatted(LocalDate.now(), finalToolContext),
                 references.size());
+        // 有文档分片引用时做引用补齐与生成后校验；纯结构化查询结果没有原文证据，不做数值/引用校验
         Flux<String> content = memoryClient.prompt()
                 .system(system)
                 .user(question)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
                 .stream()
                 .content();
-        Flux<ServerSentEvent<String>> body = citedTokenStream(content, references.size())
+        Flux<ServerSentEvent<String>> body = (hasDocumentReferences(references)
+                ? validatedTokenStream(content, references.size(), question, references)
+                : citedTokenStream(content, references.size()))
                 .onErrorResume(e -> {
                     log.error("Tool Calling 回答生成失败", e);
                     if (finalToolContext == null || finalToolContext.isBlank()) {
@@ -772,6 +777,22 @@ public class RagOrchestrator {
                     return Flux.just(tokenEvent("模型生成回答失败，以下为工具查询结果：\n\n" + truncate(finalToolContext, 1800)));
                 });
         return Flux.concat(Flux.just(metaEvent(meta)), body);
+    }
+
+    /**
+     * 引用列表中是否包含带原文的文档分片（结构化查询引用只有表元信息，不能作为数值/引用校验依据）。
+     */
+    private static boolean hasDocumentReferences(List<SourceReference> references) {
+        if (references == null || references.isEmpty()) {
+            return false;
+        }
+        for (SourceReference ref : references) {
+            if (ref != null && !SourceReference.TYPE_STRUCTURED.equals(ref.getType())
+                    && ref.getContent() != null && !ref.getContent().isBlank()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String joinNotes(String first, String second) {
@@ -910,7 +931,7 @@ public class RagOrchestrator {
             return system + "\n本轮没有可引用的资料编号，请不要在回答中标注 [n]。\n";
         }
         return system + "\n本轮可引用编号仅限 [1] 至 [" + maxIndex
-                + "]；每个包含资料事实的结论句末都应标注一个该范围内的 [n]，不要标注范围外编号，也不要把金额、人数等数字写成引用；引用时只保留 [n] 本身，不要写成链接。\n";
+                + "]；每个包含资料事实的结论句都必须在句号/分号前标注一个该范围内的 [n]，分号隔开的每个分句、列表每一项也要各自标注，不要只在段末标一次；不要标注范围外编号，也不要把金额、人数等数字写成引用；引用时只保留 [n] 本身，不要写成链接。\n";
     }
 
     /**
@@ -978,8 +999,9 @@ public class RagOrchestrator {
     }
 
     /**
-     * 向量问答专用：流式输出并同步累积完整回答，流结束后追加生成后校验事件（grounding）。
-     * 校验在独立线程池执行，不阻塞已下发的回答内容；校验失败不影响主流程。
+     * 流式输出并同步累积完整回答：流结束后先对漏标引用的结论句做程序化补齐，
+     * 有变更时下发 revision 事件替换回答全文，再追加生成后校验事件（grounding）。
+     * 校验在独立线程池执行，不阻塞已下发的回答内容；补齐与校验失败都不影响主流程。
      */
     private Flux<ServerSentEvent<String>> validatedTokenStream(Flux<String> content, int maxIndex,
                                                               String question, List<SourceReference> references) {
@@ -1003,24 +1025,38 @@ public class RagOrchestrator {
                         answer.append(tail);
                         return Flux.just(tokenEvent(tail));
                     }));
-            Flux<ServerSentEvent<String>> grounding = Flux.defer(() -> {
+            Flux<ServerSentEvent<String>> tail = Flux.defer(() -> {
+                        String streamed = answer.toString();
+                        String finalAnswer = streamed;
+                        List<ServerSentEvent<String>> events = new ArrayList<>();
+                        try {
+                            CitationBackfiller.Result backfilled = CitationBackfiller.backfill(streamed, references);
+                            if (backfilled.changed() && !backfilled.answer().equals(streamed)) {
+                                finalAnswer = backfilled.answer();
+                                events.add(ServerSentEvent.<String>builder()
+                                        .event("revision")
+                                        .data(finalAnswer)
+                                        .build());
+                            }
+                        } catch (Exception e) {
+                            log.warn("引用补齐失败，保留模型原始回答: {}", e.getMessage());
+                        }
                         try {
                             GroundingResult result = groundednessValidator.validate(
-                                    question, answer.toString(), references);
-                            if (result == null || GroundingResult.STATUS_SKIPPED.equals(result.getStatus())) {
-                                return Flux.empty();
+                                    question, finalAnswer, references);
+                            if (result != null && !GroundingResult.STATUS_SKIPPED.equals(result.getStatus())) {
+                                events.add(ServerSentEvent.<String>builder()
+                                        .event("grounding")
+                                        .data(JSON.toJSONString(result))
+                                        .build());
                             }
-                            return Flux.just(ServerSentEvent.<String>builder()
-                                    .event("grounding")
-                                    .data(JSON.toJSONString(result))
-                                    .build());
                         } catch (Exception e) {
                             log.warn("生成后校验失败，跳过校验事件: {}", e.getMessage());
-                            return Flux.empty();
                         }
+                        return Flux.fromIterable(events);
                     })
                     .subscribeOn(Schedulers.boundedElastic());
-            return tokens.concatWith(grounding);
+            return tokens.concatWith(tail);
         });
     }
 

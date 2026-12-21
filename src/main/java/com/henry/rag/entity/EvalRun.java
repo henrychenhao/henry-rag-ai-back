@@ -43,8 +43,11 @@ public class EvalRun {
     /** 上下文精度 */
     private Double contextPrecision;
 
-    /** 忠实度（生成后校验通过率） */
+    /** 忠实度（无数字/语义无依据问题的可回答用例占比，仅缺引用不计为无依据） */
     private Double faithfulness;
+
+    /** 引用覆盖率（回答带有效 [n] 的可回答用例占比） */
+    private Double citationCoverage;
 
     /** 拒答准确率 */
     private Double refusalAccuracy;

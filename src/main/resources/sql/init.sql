@@ -194,6 +194,7 @@ CREATE TABLE IF NOT EXISTS `kb_eval_run` (
     `source_recall` DOUBLE NULL,
     `context_precision` DOUBLE NULL,
     `faithfulness` DOUBLE NULL,
+    `citation_coverage` DOUBLE NULL,
     `refusal_accuracy` DOUBLE NULL,
     `keyword_hit_rate` DOUBLE NULL,
     `avg_latency_ms` DOUBLE NULL,

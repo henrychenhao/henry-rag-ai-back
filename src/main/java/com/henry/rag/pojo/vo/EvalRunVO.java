@@ -24,6 +24,7 @@ public class EvalRunVO {
     private Double sourceRecall;
     private Double contextPrecision;
     private Double faithfulness;
+    private Double citationCoverage;
     private Double refusalAccuracy;
     private Double keywordHitRate;
     private Double avgLatencyMs;
