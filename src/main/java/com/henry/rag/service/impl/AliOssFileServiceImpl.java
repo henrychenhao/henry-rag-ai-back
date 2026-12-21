@@ -236,7 +236,7 @@ public class AliOssFileServiceImpl extends ServiceImpl<AliOssFileMapper, AliOssF
                         ? List.of() : JSON.parseArray(file.getVectorId(), String.class);
                 if (vectorIds != null && !vectorIds.isEmpty()) {
                     vectorStore.delete(vectorIds);
-                    hybridRetriever.invalidate();
+                    hybridRetriever.onChunksRemoved(vectorIds);
                 }
             } catch (Exception e) {
                 log.warn("彻底删除资料 {} 向量失败（可能残留分片）: {}", file.getId(), e.getMessage());

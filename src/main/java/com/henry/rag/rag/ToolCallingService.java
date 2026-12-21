@@ -309,7 +309,9 @@ public class ToolCallingService {
         }
         // 与向量问答一致：召回候选全部进入混合融合与精排，精排后再按精排分数裁剪
         List<Document> merged = hybridRetriever.merge(query, scopeFiles, dedupe(docs));
-        return RelevanceFilter.filterAfterRerank(documentReranker.rerank(query, merged));
+        // 与向量问答一致：精排裁剪后展开为父分片上下文
+        return ParentContextExpander.expand(
+                RelevanceFilter.filterAfterRerank(documentReranker.rerank(query, merged)));
     }
 
     private List<Document> doSearch(String query, String filter, double threshold) {

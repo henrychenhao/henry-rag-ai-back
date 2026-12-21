@@ -20,6 +20,8 @@ public final class SourceLocator {
     private static final int[] FALLBACK_PREFIX_LENGTHS = {400, 200, 100, 50, 24};
     /** 分片切分时附加的行内标记，如花名册感知改写加的「[一（1）班] 」 */
     private static final Pattern INLINE_MARKER = Pattern.compile("\\[[^\\[\\]\\n]{1,24}]\\s*");
+    /** 分片索引前缀，如「【文档：xx｜章节：A > B】」，只用于检索、不属于原文内容 */
+    private static final Pattern SECTION_PREFIX = Pattern.compile("^\\s*【[^【】\\n]{1,200}】\\s*");
     /** 模糊匹配时每条片段最多参与投票的 token 数 */
     private static final int MAX_TOKENS = 80;
     /** 模糊匹配时片段需要的 token 命中页内文本比例 */
@@ -223,7 +225,8 @@ public final class SourceLocator {
         if (text == null || text.isEmpty()) {
             return text;
         }
-        return INLINE_MARKER.matcher(text).replaceAll(" ").strip();
+        String withoutPrefix = SECTION_PREFIX.matcher(text).replaceFirst("");
+        return INLINE_MARKER.matcher(withoutPrefix).replaceAll(" ").strip();
     }
 
     /**

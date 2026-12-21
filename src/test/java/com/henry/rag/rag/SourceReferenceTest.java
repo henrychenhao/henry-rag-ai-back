@@ -28,7 +28,7 @@ class SourceReferenceTest {
         SourceReference ref = SourceReference.fromChunk(1, "a.txt", " ", null, text, null);
         assertNull(ref.getFileId());
         assertTrue(ref.getSnippet().length() <= 161);
-        assertTrue(ref.getContent().length() <= 1501);
+        assertTrue(ref.getContent().length() <= 1801);
         assertTrue(ref.getContent().endsWith("…"));
     }
 

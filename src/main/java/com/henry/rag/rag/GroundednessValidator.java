@@ -107,7 +107,9 @@ public class GroundednessValidator {
 
         List<GroundingIssue> issues = new ArrayList<>(GroundingRules.check(answer, refs, requireCitations));
         boolean llmChecked = false;
-        if (llmEnabled && chatClient != null) {
+        // 纯拒答回答不含事实结论，跳过语义核查：模型偶尔把拒答话术或资料片段当成「无依据结论」误报
+        boolean pureRefusal = pureRefusal(answer);
+        if (!pureRefusal && llmEnabled && chatClient != null) {
             LlmOutcome outcome = verifyClaims(question, answer, refs);
             llmChecked = outcome.checked();
             for (GroundingIssue issue : outcome.issues()) {
@@ -134,7 +136,7 @@ public class GroundednessValidator {
         }
         String status = issues.isEmpty() ? GroundingResult.STATUS_PASS : GroundingResult.STATUS_WARN;
         String summary = buildSummary(status, numericCount, uncitedCount, claimCount, llmChecked,
-                llmEnabled && !llmChecked);
+                !pureRefusal && llmEnabled && !llmChecked);
         List<GroundingIssue> capped = issues.size() > MAX_TOTAL_ISSUES
                 ? new ArrayList<>(issues.subList(0, MAX_TOTAL_ISSUES)) : issues;
         return GroundingResult.builder()
@@ -147,6 +149,23 @@ public class GroundednessValidator {
                 .claimIssueCount(claimCount)
                 .issues(capped)
                 .build();
+    }
+
+    /** 回答的每一句是否都是拒答 / 无信息话术（此时没有可核查的事实结论）。 */
+    static boolean pureRefusal(String answer) {
+        if (answer == null || answer.isBlank()) {
+            return false;
+        }
+        List<String> sentences = GroundingRules.splitSentences(answer);
+        if (sentences.isEmpty()) {
+            return false;
+        }
+        for (String sentence : sentences) {
+            if (!sentence.isBlank() && !GroundingRules.isRefusal(sentence)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private LlmOutcome verifyClaims(String question, String answer, List<SourceReference> references) {

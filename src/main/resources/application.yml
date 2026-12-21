@@ -76,6 +76,12 @@ henry:
 
 
 kb:
+  # 分片增强：标题 / 章节前缀参与索引（提升依赖标题词的召回），
+  # 父子分片（子分片小而精确用于检索，命中后展开父分片提供完整上下文）
+  chunking:
+    prefix-enabled: true
+    # 父分片（相邻子分片合并）的最大字符数
+    parent-max-chars: 1600
   lifecycle:
     # 到期前多少天进入临期提醒
     remind-days: 7
@@ -94,8 +100,8 @@ kb:
       # 精排接口超时（毫秒），超时即降级不影响回答
       timeout-ms: 4000
       base-url: https://dashscope.aliyuncs.com
-    # 混合检索：向量召回 + BM25 关键词召回，按 RRF 融合后再精排；
-    # 关键词召回用于补齐条款号、金额、型号、人名等字面精确词的漏召回
+    # 混合检索：向量召回 + 关键词全文检索（Milvus 2.5 中文分析器 + BM25 函数），
+    # 按 RRF 融合后再精排；关键词召回用于补齐条款号、金额、型号、人名等字面精确词的漏召回
     hybrid:
       enabled: true
       # 关键词召回保留的分片数
@@ -104,8 +110,10 @@ kb:
       min-coverage: 0.5
       # RRF 融合常数
       rrf-k: 60
-      # 关键词索引缓存刷新间隔（毫秒），入库/替换/删除时会主动失效
-      refresh-ms: 60000
+      # 关键词全文检索集合（独立于向量集合，由应用自动创建：text 字段开启分析器，BM25 函数输出稀疏向量 + 倒排索引）
+      keyword-collection: chunk_keyword
+      # 服务端分词分析器类型（Milvus analyzer：chinese 支持中文分词）
+      analyzer: chinese
     # 查询改写（多轮指代消解）：把「那玩游戏呢？」这类追问改写为独立问句后再路由与检索；
     # 模型超时/失败自动回退原问题，独立完整的问题不会调用模型
     rewrite:

@@ -3,6 +3,8 @@ package com.henry.rag.chunking;
 import com.henry.rag.transformer.ClassSectionTransformer;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -32,14 +34,46 @@ public class ChunkingService {
     private static final Pattern CHAPTER_HEADING =
             Pattern.compile("^第[零〇一二三四五六七八九十百千万两\\d]+[章节篇部].*");
 
+    /** 子分片合并为父分片时的最大字符数（默认约 2~3 个常规分片），同时受章节边界约束 */
+    public static final int DEFAULT_PARENT_MAX_CHARS = 1600;
+
+    /** 分片元数据键：文档标题、章节路径、父分片信息 */
+    public static final String META_DOC_TITLE = "docTitle";
+    public static final String META_SECTION_PATH = "sectionPath";
+    public static final String META_PARENT_INDEX = "parentIndex";
+    public static final String META_PARENT_START_CHUNK = "parentStartChunk";
+    public static final String META_PARENT_CONTENT = "parentContent";
+
     private final ClassSectionTransformer classSectionTransformer;
+    private final int parentMaxChars;
+    private final boolean prefixEnabled;
 
     public ChunkingService(ClassSectionTransformer classSectionTransformer) {
+        this(classSectionTransformer, DEFAULT_PARENT_MAX_CHARS, true);
+    }
+
+    @Autowired
+    public ChunkingService(ClassSectionTransformer classSectionTransformer,
+                           @Value("${kb.chunking.parent-max-chars:1600}") int parentMaxChars,
+                           @Value("${kb.chunking.prefix-enabled:true}") boolean prefixEnabled) {
         this.classSectionTransformer = classSectionTransformer;
+        this.parentMaxChars = Math.max(400, Math.min(4000, parentMaxChars));
+        this.prefixEnabled = prefixEnabled;
     }
 
     /**
      * 切分多个文档，保留原始 Document 元数据并补充 chunkIndex / chunkStrategy。
+     *
+     * <p>同时为每个分片生成「父子分片 + 标题前缀」信息（可通过配置关闭）：</p>
+     * <ul>
+     *   <li><b>标题 / 章节前缀</b>：识别文档标题（文件名词干）与章节路径（Markdown 标题、第X章/节、
+     *       一、xxx 等），写入分片文本开头（格式 {@code 【文档：xx｜章节：A > B】}）参与向量化与关键词检索，
+     *       让依赖章名 / 文档主题的问题也能召回；</li>
+     *   <li><b>父子关系</b>：把同一章节内相邻子分片按字符预算合并为父分片（最大
+     *       {@link #DEFAULT_PARENT_MAX_CHARS} 字），父分片正文写入每个子分片的
+     *       {@code parentContent} 元数据；检索命中子分片后可用父分片提供更完整的上下文，
+     *       同时子分片仍保持小而精确的检索粒度。</li>
+     * </ul>
      */
     public List<Document> split(List<Document> documents, ChunkingOptions options) {
         ChunkingOptions opt = options == null ? new ChunkingOptions() : options;
@@ -53,25 +87,156 @@ public class ChunkingService {
         List<Document> result = new ArrayList<>();
         int index = 0;
         for (Document document : rewritten) {
-            String text = document.getText();
-            if (text == null || text.isBlank()) {
+            String rawText = document.getText();
+            if (rawText == null || rawText.isBlank()) {
+                continue;
+            }
+            String text = normalize(rawText);
+            if (text.isEmpty()) {
                 continue;
             }
             List<String> pieces = splitText(text, opt);
+            if (pieces.isEmpty()) {
+                continue;
+            }
             Map<String, Object> baseMetadata = document.getMetadata();
-            for (String piece : pieces) {
-                String content = piece.strip();
+            String docTitle = prefixEnabled ? HeadingPathExtractor.documentTitle(sourceOf(baseMetadata), text) : "";
+            List<HeadingPathExtractor.Heading> headings = prefixEnabled
+                    ? HeadingPathExtractor.scan(text) : List.of();
+            List<Span> spans = locateSpans(text, pieces);
+            List<String> paths = new ArrayList<>(pieces.size());
+            for (Span span : spans) {
+                paths.add(prefixEnabled ? HeadingPathExtractor.pathAt(headings, span.start()) : "");
+            }
+            ParentInfo parents = buildParents(text, docTitle, spans, paths, index);
+
+            for (int i = 0; i < pieces.size(); i++) {
+                String content = pieces.get(i).strip();
                 if (content.isEmpty()) {
                     continue;
                 }
                 Map<String, Object> metadata = baseMetadata == null ? new HashMap<>() : new HashMap<>(baseMetadata);
                 metadata.put("chunkIndex", index);
                 metadata.put("chunkStrategy", strategy.name());
-                result.add(new Document(content, metadata));
+                if (prefixEnabled) {
+                    String sectionPath = paths.get(i);
+                    if (!docTitle.isBlank()) {
+                        metadata.put(META_DOC_TITLE, docTitle);
+                    }
+                    if (!sectionPath.isBlank()) {
+                        metadata.put(META_SECTION_PATH, sectionPath);
+                    }
+                    Integer parentIndex = parents.indexByChild().get(i);
+                    String parentContent = parents.contentByChild().get(i);
+                    if (parentIndex != null && parentContent != null) {
+                        metadata.put(META_PARENT_INDEX, parentIndex);
+                        metadata.put(META_PARENT_START_CHUNK, parents.startChunkByChild().get(i));
+                        metadata.put(META_PARENT_CONTENT, parentContent);
+                    }
+                }
+                String indexedText = prefixEnabled
+                        ? HeadingPathExtractor.prefix(docTitle, paths.get(i)) + content
+                        : content;
+                result.add(new Document(indexedText, metadata));
                 index++;
             }
         }
         return result;
+    }
+
+    // ---------------------------------------------------------------------
+    // 父子分片与标题前缀辅助
+    // ---------------------------------------------------------------------
+
+    /** 子分片在归一化文本中的近似区间 */
+    private record Span(int start, int end) {
+    }
+
+    /** 每个子分片的父分片信息（按子分片下标索引） */
+    private record ParentInfo(Map<Integer, Integer> indexByChild,
+                              Map<Integer, Integer> startChunkByChild,
+                              Map<Integer, String> contentByChild) {
+    }
+
+    /**
+     * 把每个子分片映射回归一化文本中的位置：按顺序探测分片开头，兼容重叠与空白裁剪。
+     */
+    private static List<Span> locateSpans(String text, List<String> pieces) {
+        List<Span> spans = new ArrayList<>(pieces.size());
+        int cursor = 0;
+        for (String piece : pieces) {
+            String content = piece == null ? "" : piece.strip();
+            if (content.isEmpty()) {
+                spans.add(new Span(Math.min(cursor, text.length()), Math.min(cursor, text.length())));
+                continue;
+            }
+            int probeLen = Math.min(content.length(), 24);
+            String head = content.substring(0, probeLen);
+            int pos = text.indexOf(head, Math.min(cursor, text.length()));
+            if (pos < 0) {
+                pos = text.indexOf(head);
+            }
+            if (pos < 0) {
+                pos = Math.min(cursor, text.length());
+            }
+            int end = Math.min(text.length(), pos + content.length());
+            spans.add(new Span(pos, Math.max(pos, end)));
+            cursor = Math.max(cursor, pos + 1);
+        }
+        return spans;
+    }
+
+    /**
+     * 相邻子分片（同一章节路径、合并后不超过父分片上限）组成一个父分片，
+     * 父分片正文取原文连续切片并带上一次标题前缀。
+     */
+    private ParentInfo buildParents(String text, String docTitle, List<Span> spans, List<String> paths,
+                                    int firstChunkIndex) {
+        Map<Integer, Integer> indexByChild = new HashMap<>();
+        Map<Integer, Integer> startChunkByChild = new HashMap<>();
+        Map<Integer, String> contentByChild = new HashMap<>();
+        int n = spans.size();
+        int parentCounter = 0;
+        int i = 0;
+        while (i < n) {
+            int start = spans.get(i).start();
+            String path = paths.get(i);
+            int j = i + 1;
+            while (j < n && paths.get(j).equals(path)
+                    && spans.get(j).end() - start <= parentMaxChars) {
+                j++;
+            }
+            // 只有多个子分片合并时父分片才有增益；单个子分片不重复存一份正文
+            if (j - i > 1) {
+                int end = spans.get(j - 1).end();
+                int from = Math.max(0, Math.min(start, text.length()));
+                int to = Math.max(from, Math.min(end, text.length()));
+                String rawParent = text.substring(from, to).strip();
+                if (!rawParent.isEmpty() && rawParent.length() <= parentMaxChars + 200) {
+                    String content = HeadingPathExtractor.prefix(docTitle, path) + rawParent;
+                    for (int k = i; k < j; k++) {
+                        indexByChild.put(k, parentCounter);
+                        startChunkByChild.put(k, firstChunkIndex + i);
+                        contentByChild.put(k, content);
+                    }
+                    parentCounter++;
+                }
+            }
+            i = j;
+        }
+        return new ParentInfo(indexByChild, startChunkByChild, contentByChild);
+    }
+
+    /** 取文档来源文件名（Tika 解析写入的 source 或上传时写入的 fileName） */
+    private static String sourceOf(Map<String, Object> metadata) {
+        if (metadata == null) {
+            return null;
+        }
+        Object source = metadata.get("source");
+        if (source == null || String.valueOf(source).isBlank()) {
+            source = metadata.get("fileName");
+        }
+        return source == null ? null : String.valueOf(source);
     }
 
     /**

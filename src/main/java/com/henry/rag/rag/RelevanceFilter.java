@@ -33,6 +33,16 @@ public final class RelevanceFilter {
      * 不再套用向量分的绝对下限，只保留不低于本轮最高精排分该比例的分片。
      */
     public static final double RERANK_RELATIVE_RATIO = 0.5;
+    /**
+     * 低置信收紧系数：精排最高分较低时，0.5 倍的相对阈值会放进「刚过一半分」的噪声分片，
+     * 改为要求候选达到最高分的这一比例（如最高 0.166、噪声 0.102 时收紧到 0.125 即可挡掉）。
+     */
+    public static final double RERANK_LOW_CONFIDENCE_RATIO = 0.75;
+    /**
+     * 低置信收紧的分数上限：仅当最高分低于 {@code 该值 / 0.75 ≈ 0.16} 时收紧系数生效；
+     * 同时把绝对下限封顶在该值，避免最高分很高时把正常多来源候选误裁。
+     */
+    public static final double RERANK_LOW_CONFIDENCE_CAP = 0.12;
     /** 精排后最多保留的分片数（与精排 top-n 对齐） */
     public static final int RERANK_MAX_RESULTS = 10;
 
@@ -72,7 +82,11 @@ public final class RelevanceFilter {
         if (candidates.isEmpty()) {
             return candidates;
         }
-        double cutoff = topScore * RERANK_RELATIVE_RATIO;
+        // 相对阈值 + 低置信收紧：top*0.5 与 min(0.12, top*0.75) 取大者。
+        // 高分（top≥0.24）时等价于原 0.5 倍阈值；低分（如 top=0.19）时门槛抬高到 0.12，
+        // 挡掉精排分仅 0.09~0.11 的跨主题噪声分片。
+        double cutoff = Math.max(topScore * RERANK_RELATIVE_RATIO,
+                Math.min(RERANK_LOW_CONFIDENCE_CAP, topScore * RERANK_LOW_CONFIDENCE_RATIO));
         List<Document> kept = new ArrayList<>();
         for (Document doc : candidates) {
             Double score = rerankScore(doc);

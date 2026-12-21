@@ -104,6 +104,30 @@ class RelevanceFilterTest {
     }
 
     @Test
+    void afterRerankTightensCutoffWhenTopScoreIsLow() {
+        // 复现制度文档问答：top=0.188 时，POC 噪声分片 0.096 刚好超过 0.5 倍阈值（0.094）被误放进来
+        List<Document> docs = List.of(
+                docWithRerank("1", "作废文件图纸条款", 0.188, 0.17),
+                docWithRerank("2", "制度其他条款", 0.142, 0.16),
+                docWithRerank("3", "制度另一些条款", 0.129, 0.14),
+                docWithRerank("4", "POC 测试方案表格", 0.096, 0.21));
+        // 低置信收紧后 cutoff = max(0.188*0.5, min(0.12, 0.188*0.75)) = 0.12
+        List<Document> kept = RelevanceFilter.filterAfterRerank(docs);
+        assertEquals(List.of("1", "2", "3"), kept.stream().map(Document::getId).toList());
+    }
+
+    @Test
+    void afterRerankKeepsHighConfidenceMultiSource() {
+        // 精排最高分较高时保持原 0.5 倍阈值，不误伤多来源候选
+        List<Document> docs = List.of(
+                docWithRerank("1", "制度条款", 0.62, 0.3),
+                docWithRerank("2", "另一文档表格", 0.34, 0.25),
+                docWithRerank("3", "无关内容", 0.20, 0.2));
+        List<Document> kept = RelevanceFilter.filterAfterRerank(docs);
+        assertEquals(List.of("1", "2"), kept.stream().map(Document::getId).toList());
+    }
+
+    @Test
     void afterRerankFallsBackToVectorFilterWithoutRerankScores() {
         List<Document> docs = List.of(
                 doc("1", "考勤制度", 0.58),

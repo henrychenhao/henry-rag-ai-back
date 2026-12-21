@@ -67,13 +67,35 @@ public class HybridRetriever {
     }
 
     /**
-     * 资料入库、版本替换或彻底删除后刷新关键词索引缓存。
+     * 写穿：新分片入库后同步写入全文检索集合（失败仅告警，由后台差异同步兜底）。
+     */
+    public void onChunksAdded(List<Document> docs) {
+        try {
+            keywordRetriever.indexChunks(docs);
+        } catch (Exception e) {
+            log.warn("关键词全文索引写入异常: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 写穿：分片删除（入库回滚 / 版本替换 / 彻底删除）后同步清理全文索引。
+     */
+    public void onChunksRemoved(List<String> ids) {
+        try {
+            keywordRetriever.removeChunks(ids);
+        } catch (Exception e) {
+            log.warn("关键词全文索引删除异常: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * 触发关键词全文索引与向量集合的差异同步（保留兼容；正常入库/删除已写穿）。
      */
     public void invalidate() {
         try {
             keywordRetriever.invalidate();
         } catch (Exception ignore) {
-            // 缓存失效失败不影响主流程，最多等待 TTL 自动刷新
+            // 同步失败不影响主流程，下次写入或启动时会再次同步
         }
     }
 }

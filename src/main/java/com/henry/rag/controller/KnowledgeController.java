@@ -237,7 +237,7 @@ public class KnowledgeController {
 
             // 6. 新版本向量化并保存（此时旧版本仍在服务）
             vectorStore.add(enriched);
-            hybridRetriever.invalidate();
+            hybridRetriever.onChunksAdded(enriched);
             fileRecord.setVectorId(JSON.toJSONString(enriched.stream().map(Document::getId).collect(Collectors.toList())));
             fileRecord.setUpdateTime(new Date());
             aliOssFileService.updateById(fileRecord);
@@ -267,8 +267,9 @@ public class KnowledgeController {
     private void cleanupFailedIngest(AliOssFile fileRecord, List<Document> enriched, String url) {
         if (!enriched.isEmpty()) {
             try {
-                vectorStore.delete(enriched.stream().map(Document::getId).collect(Collectors.toList()));
-                hybridRetriever.invalidate();
+                List<String> ids = enriched.stream().map(Document::getId).collect(Collectors.toList());
+                vectorStore.delete(ids);
+                hybridRetriever.onChunksRemoved(ids);
             } catch (Exception e) {
                 log.warn("清理失败版本向量失败（fileId={}）: {}", fileRecord.getId(), e.getMessage());
             }
@@ -317,7 +318,7 @@ public class KnowledgeController {
                     ? List.of() : JSON.parseArray(previous.getVectorId(), String.class);
             if (oldVectorIds != null && !oldVectorIds.isEmpty()) {
                 vectorStore.delete(oldVectorIds);
-                hybridRetriever.invalidate();
+                hybridRetriever.onChunksRemoved(oldVectorIds);
             }
         } catch (Exception e) {
             log.error("清理旧版本 {} 向量失败（旧分片可能仍可被召回）: {}", previous.getId(), e.getMessage());

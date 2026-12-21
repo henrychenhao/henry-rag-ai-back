@@ -25,7 +25,7 @@ public class SourceReference {
     /** 片段预览的最大长度 */
     private static final int SNIPPET_MAX_CHARS = 160;
     /** 完整原文的最大长度 */
-    private static final int CONTENT_MAX_CHARS = 1500;
+    private static final int CONTENT_MAX_CHARS = 1800;
 
     /** 引用编号（从 1 开始，对应正文中的 [n]） */
     private Integer index;

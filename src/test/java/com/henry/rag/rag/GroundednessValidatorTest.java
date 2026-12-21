@@ -115,6 +115,15 @@ class GroundednessValidatorTest {
     }
 
     @Test
+    void pureRefusalIsDetected() {
+        assertTrue(GroundednessValidator.pureRefusal("在所选文档中未找到相关信息。"));
+        assertTrue(GroundednessValidator.pureRefusal("知识库中未找到相关信息"));
+        assertFalse(GroundednessValidator.pureRefusal("在所选文档中未找到相关信息。您可以补充制度文档。"));
+        assertFalse(GroundednessValidator.pureRefusal("迟到一次罚款5元[1]。"));
+        assertFalse(GroundednessValidator.pureRefusal(""));
+    }
+
+    @Test
     void detectsQuestionEchoClaims() {
         assertTrue(GroundednessValidator.isQuestionEcho("周末加班有加班费吗？", "周末加班有加班费吗？"));
         assertFalse(GroundednessValidator.isQuestionEcho("迟到可免罚", "迟到怎么处理"));

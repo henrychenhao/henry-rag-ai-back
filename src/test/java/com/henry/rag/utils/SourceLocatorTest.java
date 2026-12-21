@@ -111,6 +111,16 @@ class SourceLocatorTest {
     }
 
     @Test
+    void locateIgnoresSectionPrefixAndInlineMarkers() {
+        String raw = "职员不得迟到和早退，迟到、早退一次罚款5元。";
+        String needle = "【文档：企业办公室规章制度｜章节：第一章 考勤 > 第一节 迟到】\n职员不得迟到和早退，迟到、早退一次罚款5元。";
+        SourceLocator.Span span = SourceLocator.locate(raw, needle);
+        assertNotNull(span, "章节前缀不应影响原文定位");
+        assertEquals(raw, raw.substring(span.start(), span.end()));
+        assertEquals("张三 男", SourceLocator.stripInlineMarkers("【文档：分班表】\n[一（1）班] 张三 男"));
+    }
+
+    @Test
     void extractTokensDropsSingleCharsAndMaskedNumbers() {
         List<String> tokens = SourceLocator.extractTokens("[一（1）班] 李辰晞 360302********2522 女 男");
         assertTrue(tokens.contains("李辰晞"));

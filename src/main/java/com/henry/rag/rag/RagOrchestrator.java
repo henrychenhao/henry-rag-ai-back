@@ -342,7 +342,8 @@ public class RagOrchestrator {
         List<Document> candidates = hybridRetriever.merge(question, scopeFiles,
                 docs == null ? List.of() : docs);
         List<Document> reranked = documentReranker.rerank(question, candidates);
-        return RelevanceFilter.filterAfterRerank(reranked);
+        // 精排裁剪后做父分片上下文展开：以子分片精确命中，用父分片提供完整上下文
+        return ParentContextExpander.expand(RelevanceFilter.filterAfterRerank(reranked));
     }
 
     private List<Document> searchVector(String query, String filter, int topK, double threshold) {

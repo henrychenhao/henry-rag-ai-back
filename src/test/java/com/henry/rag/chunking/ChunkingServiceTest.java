@@ -156,6 +156,60 @@ class ChunkingServiceTest {
     }
 
     @Test
+    void split_shouldAddHeadingPrefixAndParentContext() {
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put("source", "企业办公室规章制度.doc");
+        String body = "1.职员不得迟到和早退，迟到、早退一次罚款5元。\n"
+                + "2.职员工作时间不得做私活，发现一次罚款50元，劝解不听者作辞退处理。\n"
+                + "3.职员上班期间不得玩游戏，发现一次罚款20元，劝解不听者给予记过处分。";
+        Document doc = new Document("# 办公室规章制度\n" + body, metadata);
+
+        List<Document> chunks = service.split(List.of(doc), options(ChunkingStrategy.SENTENCE, 100, 0));
+
+        assertTrue(chunks.size() > 1, "应切成多个子分片");
+        for (Document chunk : chunks) {
+            Map<String, Object> md = chunk.getMetadata();
+            String text = chunk.getText();
+            assertTrue(text.startsWith("【文档：企业办公室规章制度｜章节：办公室规章制度】"), "分片文本应带标题 / 章节前缀: " + text);
+            assertEquals("企业办公室规章制度", md.get("docTitle"));
+            assertEquals("办公室规章制度", md.get("sectionPath"));
+            assertNotNull(md.get("parentIndex"));
+            assertNotNull(md.get("parentContent"));
+            assertEquals(0, md.get("parentStartChunk"));
+            String parent = String.valueOf(md.get("parentContent"));
+            assertTrue(parent.contains("迟到"), "父分片应覆盖相邻子分片正文");
+            assertTrue(parent.contains("玩游戏"));
+            assertTrue(parent.startsWith("【文档：企业办公室规章制度｜章节：办公室规章制度】"));
+        }
+    }
+
+    @Test
+    void split_parentContextShouldNotCrossSections() {
+        Map<String, Object> metadata = new HashMap<>();
+        metadata.put("source", "考勤制度.txt");
+        String text = "# 第一章 考勤\n" + "迟到早退一次罚款5元。".repeat(15)
+                + "\n# 第二章 行为规范\n" + "上班玩游戏一次罚款20元。".repeat(15);
+        Document doc = new Document(text, metadata);
+
+        List<Document> chunks = service.split(List.of(doc), options(ChunkingStrategy.HEADING, 100, 0));
+
+        java.util.Set<Integer> sectionParents = new java.util.HashSet<>();
+        for (Document chunk : chunks) {
+            String path = String.valueOf(chunk.getMetadata().get("sectionPath"));
+            String parent = String.valueOf(chunk.getMetadata().get("parentContent"));
+            if (path.contains("考勤")) {
+                assertFalse(parent.contains("玩游戏"), "第一章的父分片不应混入第二章内容");
+            } else {
+                assertFalse(parent.contains("迟到"), "第二章的父分片不应混入第一章内容");
+            }
+            sectionParents.add(chunk.getMetadata().get("parentIndex") == null ? -1
+                    : ((Number) chunk.getMetadata().get("parentIndex")).intValue());
+            assertTrue(chunk.getText().contains("章节：第一章 考勤") || chunk.getText().contains("章节：第二章 行为规范"));
+        }
+        assertTrue(sectionParents.size() >= 2, "不同章节应属于不同父分片");
+    }
+
+    @Test
     void invalidOptions_shouldThrowReadableMessage() {
         IllegalArgumentException overlapErr = assertThrows(IllegalArgumentException.class,
                 () -> options(ChunkingStrategy.RECURSIVE, 100, 80).validate());
