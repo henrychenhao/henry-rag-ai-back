@@ -58,6 +58,28 @@ class Bm25IndexTest {
     }
 
     @Test
+    void expandsQueryTermsWithSynonymsForKeywordRecall() {
+        Map<String, List<String>> docs = new LinkedHashMap<>();
+        docs.put("fire", List.of("职员", "打架", "劝解", "不听", "辞退", "处理"));
+        Bm25Index index = Bm25Index.fromTokens(docs);
+
+        // 「开除」字面不在文档里，但同义词扩展后可以命中「辞退」分片
+        List<Bm25Index.Hit> hits = index.search("开除", 5, 0.5);
+        assertFalse(hits.isEmpty());
+        assertEquals("fire", hits.get(0).id());
+        assertTrue(hits.get(0).score() > 0);
+    }
+
+    @Test
+    void synonymExpansionDoesNotBypassCoverageThreshold() {
+        Map<String, List<String>> docs = new LinkedHashMap<>();
+        docs.put("fire", List.of("职员", "打架", "辞退"));
+        Bm25Index index = Bm25Index.fromTokens(docs);
+        // 只有「开除」靠同义词覆盖，另一个无关词未覆盖，覆盖率 0.5 < 0.8 应被拒绝
+        assertEquals(List.of(), index.search("开除天气", 5, 0.8));
+    }
+
+    @Test
     void buildsFromDocuments() {
         List<Document> docs = List.of(
                 Document.builder().id("a").text("迟到早退一次罚款5元").build(),

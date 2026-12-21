@@ -23,6 +23,8 @@ public class EvalCaseResultVO {
     private List<String> expectedKeywords;
     /** 路由模式 */
     private String mode;
+    /** 多轮指代改写后的独立问句（未改写时为 null） */
+    private String rewrittenQuestion;
     /** 实际召回的来源文件名 */
     private List<String> sources;
     /** 引用分片数 */

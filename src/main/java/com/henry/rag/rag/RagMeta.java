@@ -47,4 +47,6 @@ public class RagMeta {
     private List<ToolCallTrace> tools;
     /** 降级说明 */
     private String fallbackNote;
+    /** 多轮指代改写后的独立问句（未改写时不返回） */
+    private String rewrittenQuery;
 }

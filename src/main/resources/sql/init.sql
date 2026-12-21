@@ -179,6 +179,7 @@ CREATE TABLE IF NOT EXISTS `kb_eval_case` (
     `expected_keywords` VARCHAR(1000) NULL COMMENT '期望答案关键词 JSON 数组',
     `unanswerable` TINYINT NOT NULL DEFAULT 0 COMMENT '1 表示知识库无答案',
     `enabled` TINYINT NOT NULL DEFAULT 1,
+    `history` VARCHAR(1000) NULL COMMENT '多轮用例的前置对话问题 JSON 数组',
     `remark` VARCHAR(500) NULL,
     `create_time` DATETIME NULL,
     `update_time` DATETIME NULL,

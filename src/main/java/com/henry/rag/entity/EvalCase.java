@@ -43,6 +43,9 @@ public class EvalCase {
     /** 是否启用（1 启用 / 0 停用） */
     private Integer enabled;
 
+    /** 多轮用例的前置对话问题（JSON 数组字符串）；非空时评估会在同一会话中先执行这些轮次 */
+    private String history;
+
     /** 备注 */
     private String remark;
 

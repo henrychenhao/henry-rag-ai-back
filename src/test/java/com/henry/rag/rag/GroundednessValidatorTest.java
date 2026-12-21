@@ -115,6 +115,13 @@ class GroundednessValidatorTest {
     }
 
     @Test
+    void detectsQuestionEchoClaims() {
+        assertTrue(GroundednessValidator.isQuestionEcho("周末加班有加班费吗？", "周末加班有加班费吗？"));
+        assertFalse(GroundednessValidator.isQuestionEcho("迟到可免罚", "迟到怎么处理"));
+        assertFalse(GroundednessValidator.isQuestionEcho("", "迟到怎么处理"));
+    }
+
+    @Test
     void rejectsNonJsonLlmOutput() {
         assertThrows(IllegalStateException.class,
                 () -> GroundednessValidator.parseLlmIssues("抱歉，我无法判断"));

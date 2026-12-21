@@ -21,6 +21,8 @@ public class EvalCaseVO {
     private String category;
     private List<String> expectedFiles;
     private List<String> expectedKeywords;
+    /** 多轮用例的前置对话问题（按顺序执行） */
+    private List<String> history;
     private boolean unanswerable;
     private boolean enabled;
     private String remark;

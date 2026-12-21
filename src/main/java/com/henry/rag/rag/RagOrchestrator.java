@@ -141,6 +141,7 @@ public class RagOrchestrator {
     private final DocumentReranker documentReranker;
     private final HybridRetriever hybridRetriever;
     private final GroundednessValidator groundednessValidator;
+    private final QueryRewriter queryRewriter;
     private final ExecutorService mapExecutor;
 
     public RagOrchestrator(ChatModel chatModel, ChatMemory chatMemory, VectorStore vectorStore,
@@ -148,7 +149,7 @@ public class RagOrchestrator {
                            StructuredDataService structuredDataService, ToolCallingService toolCallingService,
                            AliOssFileMapper aliOssFileMapper, DocLifecycleGuard docLifecycleGuard,
                            DocumentReranker documentReranker, HybridRetriever hybridRetriever,
-                           GroundednessValidator groundednessValidator) {
+                           GroundednessValidator groundednessValidator, QueryRewriter queryRewriter) {
         this.memoryClient = ChatClient.builder(chatModel)
                 .defaultAdvisors(
                         PromptChatMemoryAdvisor.builder(chatMemory).build(),
@@ -165,6 +166,7 @@ public class RagOrchestrator {
         this.documentReranker = documentReranker;
         this.hybridRetriever = hybridRetriever;
         this.groundednessValidator = groundednessValidator;
+        this.queryRewriter = queryRewriter;
         this.mapExecutor = Executors.newFixedThreadPool(MAP_CONCURRENCY, r -> {
             Thread t = new Thread(r, "rag-map-worker");
             t.setDaemon(true);
@@ -181,7 +183,17 @@ public class RagOrchestrator {
      * 回答入口：先路由，再分派到对应执行链路。
      */
     public Flux<ServerSentEvent<String>> answer(String question, List<String> sources, String conversationId) {
-        String q = question == null ? "" : question.strip();
+        String original = question == null ? "" : question.strip();
+        // 多轮指代消解：把「那玩游戏呢？」这类追问改写成独立问句后再路由与检索；
+        // 改写失败 / 超时自动回退原问题，不影响问答主流程
+        String q = original;
+        if (queryRewriter != null) {
+            String rewritten = queryRewriter.rewrite(original, conversationId);
+            if (rewritten != null && !rewritten.isBlank() && !rewritten.equals(original)) {
+                log.info("查询改写（多轮指代消解）：{} -> {}", original, rewritten);
+                q = rewritten;
+            }
+        }
         RouteDecision decision;
         try {
             decision = queryRouter.route(q, sources);
@@ -193,6 +205,9 @@ public class RagOrchestrator {
                     .scopeSource("all")
                     .reason("路由异常，已降级为全库向量检索")
                     .build();
+        }
+        if (!q.equals(original)) {
+            decision.setRewrittenQuery(q);
         }
         if (decision.isScopeUnavailable()) {
             RagMeta meta = RagMeta.builder()
@@ -255,6 +270,7 @@ public class RagOrchestrator {
                         .structuredTables(tables)
                         .reason(detail + "；" + decision.getReason())
                         .fallbackNote(decision.getFallbackNote())
+                .rewrittenQuery(decision.getRewrittenQuery())
                         .build();
                 return toolCallingAnswer(question, toolDecision, conversationId,
                         "向量检索未召回相关分片，请重新选择工具：需要精确数据时调用 queryStructuredData，"
@@ -270,6 +286,7 @@ public class RagOrchestrator {
                     .scopeSource(decision.getScopeSource())
                     .scopeFiles(emptyToNull(decision.getScopeFiles()))
                     .fallbackNote(decision.getFallbackNote())
+                .rewrittenQuery(decision.getRewrittenQuery())
                     .build();
             String reply = decision.getScopeFiles().isEmpty()
                     ? "知识库中暂未检索到与这个问题相关的内容。请确认文档已上传并完成向量化，或换个问法再试。"
@@ -290,6 +307,7 @@ public class RagOrchestrator {
                 .references(emptyToNull(references))
                 .retrievedCount(dedup.size())
                 .fallbackNote(decision.getFallbackNote())
+                .rewrittenQuery(decision.getRewrittenQuery())
                 .build();
 
         String system = withCitationGuard(
@@ -390,6 +408,7 @@ public class RagOrchestrator {
                     .reason("识别为统计/查询类问题，但规则化 SQL 未能完成，切换为 Tool Calling 兜底路由，由大模型重新选择工具；"
                             + decision.getReason())
                     .fallbackNote("结构化 SQL 未成功（" + safe(error) + "），已切换为 Tool Calling 兜底。")
+                    .rewrittenQuery(decision.getRewrittenQuery())
                     .build();
             return toolCallingAnswer(question, fallback, conversationId,
                     "此前规则化的 Text-to-SQL 执行失败，错误：" + safe(error)
@@ -408,6 +427,7 @@ public class RagOrchestrator {
                 .tables(result.getTables())
                 .references(emptyToNull(references))
                 .fallbackNote(decision.getFallbackNote())
+                .rewrittenQuery(decision.getRewrittenQuery())
                 .build();
 
         String referenceList = formatReferenceList(references);
@@ -487,6 +507,7 @@ public class RagOrchestrator {
                 .batchCount(batches.size())
                 .truncated(truncated)
                 .fallbackNote(decision.getFallbackNote())
+                .rewrittenQuery(decision.getRewrittenQuery())
                 .build();
 
         // meta 立即下发，Map 阶段在弹性线程池中阻塞执行，完成后接 Reduce 流式输出
@@ -701,6 +722,7 @@ public class RagOrchestrator {
                     .scopeSource(decision.getScopeSource())
                     .reason("Tool Calling 兜底未取得工具结果，已降级为向量检索；" + decision.getReason())
                     .fallbackNote(joinNotes(decision.getFallbackNote(), why))
+                    .rewrittenQuery(decision.getRewrittenQuery())
                     .build();
             return vectorAnswer(question, vectorDecision, conversationId, false);
         }
@@ -751,6 +773,7 @@ public class RagOrchestrator {
                 .sources(sources.isEmpty() ? null : sources)
                 .references(emptyToNull(references))
                 .fallbackNote(decision.getFallbackNote())
+                .rewrittenQuery(decision.getRewrittenQuery())
                 .build();
 
         String toolContext = outcome.getCombinedContext();

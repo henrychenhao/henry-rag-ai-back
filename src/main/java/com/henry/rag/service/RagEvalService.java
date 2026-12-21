@@ -95,6 +95,7 @@ public class RagEvalService {
                       `expected_keywords` VARCHAR(1000) NULL COMMENT '期望答案关键词 JSON 数组',
                       `unanswerable` TINYINT NOT NULL DEFAULT 0 COMMENT '1 表示知识库无答案',
                       `enabled` TINYINT NOT NULL DEFAULT 1,
+                      `history` VARCHAR(1000) NULL COMMENT '多轮用例的前置对话问题 JSON 数组',
                       `remark` VARCHAR(500) NULL,
                       `create_time` DATETIME NULL,
                       `update_time` DATETIME NULL,
@@ -128,6 +129,13 @@ public class RagEvalService {
             try {
                 jdbcTemplate.execute("ALTER TABLE `kb_eval_run` ADD COLUMN `citation_coverage` DOUBLE NULL "
                         + "COMMENT '引用覆盖率' AFTER `faithfulness`");
+            } catch (Exception ignore) {
+                // 列已存在
+            }
+            // 兼容已建好的旧表：评估用例新增多轮前置对话列（已存在时忽略报错）
+            try {
+                jdbcTemplate.execute("ALTER TABLE `kb_eval_case` ADD COLUMN `history` VARCHAR(1000) NULL "
+                        + "COMMENT '多轮用例的前置对话问题 JSON 数组' AFTER `enabled`");
             } catch (Exception ignore) {
                 // 列已存在
             }
@@ -170,6 +178,7 @@ public class RagEvalService {
         Date now = new Date();
         List<String> files = cleanList(request.getExpectedFiles());
         List<String> keywords = cleanList(request.getExpectedKeywords());
+        List<String> history = cleanList(request.getHistory());
         EvalCase entity = EvalCase.builder()
                 .question(request.getQuestion().strip())
                 .category(request.getCategory() == null || request.getCategory().isBlank()
@@ -178,6 +187,7 @@ public class RagEvalService {
                 .expectedKeywords(JSON.toJSONString(keywords))
                 .unanswerable(Boolean.TRUE.equals(request.getUnanswerable()) ? 1 : 0)
                 .enabled(request.getEnabled() == null || request.getEnabled() ? 1 : 0)
+                .history(history.isEmpty() ? null : JSON.toJSONString(history))
                 .remark(request.getRemark())
                 .updateTime(now)
                 .build();
@@ -321,6 +331,16 @@ public class RagEvalService {
             // 难例：跨条款综合（答案需同时命中多条分散在不同分片的条款）
             seeds.add(caseOf("同样是被劝解不听，做私活和打架分别会怎么处理？", "难例-跨条款", List.of(rule), List.of("辞退"), false, "第 2 条与第 12 条：均为辞退处理"));
             seeds.add(caseOf("哪些违规行为会被公司辞退处理？", "难例-跨条款", List.of(rule), List.of("打架", "客户资料"), false, "跨第 2/12/15/16/17 条综合"));
+
+            // 难例：多轮指代（追问依赖上文主语，需先做指代消解改写再检索）
+            seeds.add(caseOf("那上班玩游戏呢？", "难例-多轮指代", List.of(rule), List.of("20"), false,
+                    "多轮指代：上文问迟到罚款，追问「那…呢」需补全为上班玩游戏罚款", List.of("迟到或者早退一次罚款多少钱？")));
+            seeds.add(caseOf("那做私活怎么处理？", "难例-多轮指代", List.of(rule), List.of("50"), false,
+                    "多轮指代：上文问玩游戏罚款，追问需补全为工作时间做私活处理", List.of("上班时间玩游戏罚款多少？")));
+            seeds.add(caseOf("请假没批就直接走了呢？", "难例-多轮指代", List.of(rule), List.of("旷工"), false,
+                    "多轮指代：上文问迟到处罚，追问需补全为请假未批私自休班按旷工处理", List.of("迟到早退会被怎么处罚？")));
+            seeds.add(caseOf("那给竞争对手看方案图纸呢？", "难例-多轮指代", List.of(rule), List.of("辞退"), false,
+                    "多轮指代：上文问客户资料外泄，追问需补全为向竞争对手提供方案图纸的处理", List.of("把客户资料提供给其他公司会有什么后果？")));
         }
         if (activeFiles.contains(roster)) {
             seeds.add(caseOf("梁梓鑫在哪个班？", "分班查询", List.of(roster), List.of("一（1）班"), false, "分班表：梁梓鑫属于一（1）班"));
@@ -329,6 +349,9 @@ public class RagEvalService {
             seeds.add(caseOf("贺启航是哪个班的？", "难例-分班查询", List.of(roster), List.of("一（1）班"), false, "分班表：贺启航属于一（1）班"));
             seeds.add(caseOf("曾楚晟在哪个班？", "难例-分班查询", List.of(roster), List.of("一（2）班"), false, "分班表：曾楚晟属于一（2）班"));
             seeds.add(caseOf("巫声浩在哪个班？", "难例-分班查询", List.of(roster), List.of("一（14）班"), false, "分班表：巫声浩属于一（14）班"));
+            // 难例：多轮指代（姓名回答省略，靠改写补全「在哪个班」）
+            seeds.add(caseOf("那钟斯宸呢？", "难例-多轮指代", List.of(roster), List.of("一（2）班"), false,
+                    "多轮指代：上文问梁梓鑫的班级，追问需补全为钟斯宸在哪个班", List.of("梁梓鑫在哪个班？")));
         }
         // 拒答题与知识库内容无关，始终写入
         seeds.add(caseOf("公司年假有几天？", "不可回答校验", List.of(), List.of(), true, "知识库无年假制度"));
@@ -345,6 +368,12 @@ public class RagEvalService {
 
     private static EvalCase caseOf(String question, String category, List<String> files,
                                    List<String> keywords, boolean unanswerable, String remark) {
+        return caseOf(question, category, files, keywords, unanswerable, remark, List.of());
+    }
+
+    private static EvalCase caseOf(String question, String category, List<String> files,
+                                   List<String> keywords, boolean unanswerable, String remark,
+                                   List<String> history) {
         return EvalCase.builder()
                 .question(question)
                 .category(category)
@@ -352,6 +381,7 @@ public class RagEvalService {
                 .expectedKeywords(JSON.toJSONString(keywords))
                 .unanswerable(unanswerable ? 1 : 0)
                 .enabled(1)
+                .history(history == null || history.isEmpty() ? null : JSON.toJSONString(history))
                 .remark(remark)
                 .build();
     }
@@ -468,6 +498,20 @@ public class RagEvalService {
         AtomicReference<String> groundingRef = new AtomicReference<>();
         StringBuilder answer = new StringBuilder();
         String error = null;
+        // 多轮用例：先在同一会话中依次执行前置轮次（不采集指标），让对话记忆具备上下文，
+        // 再对最终追问计时评测（此时才能真正检验指代消解与改写效果）
+        List<String> history = parseList(c.getHistory());
+        for (String previous : history) {
+            if (previous == null || previous.isBlank()) {
+                continue;
+            }
+            try {
+                ragOrchestrator.answer(previous, List.of(), conversationId)
+                        .blockLast(Duration.ofSeconds(Math.max(10, caseTimeoutSeconds)));
+            } catch (Exception e) {
+                log.warn("评估用例 {} 前置轮次执行失败: {}", c.getId(), e.getMessage());
+            }
+        }
         long startedAt = System.currentTimeMillis();
         try {
             ragOrchestrator.answer(c.getQuestion(), List.of(), conversationId)
@@ -498,6 +542,7 @@ public class RagEvalService {
 
         JSONObject meta = parseObject(metaRef.get());
         String mode = meta == null ? null : meta.getString("mode");
+        String rewrittenQuestion = meta == null ? null : meta.getString("rewrittenQuery");
         List<String> sourceNames = new ArrayList<>();
         Set<String> sourceSet = new LinkedHashSet<>();
         int referenceCount = 0;
@@ -596,6 +641,7 @@ public class RagEvalService {
                 .expectedFiles(expectedFiles)
                 .expectedKeywords(expectedKeywords)
                 .mode(mode)
+                .rewrittenQuestion(rewrittenQuestion)
                 .sources(sourceNames)
                 .referenceCount(referenceCount)
                 .recall(recall)
@@ -723,6 +769,7 @@ public class RagEvalService {
                 .category(c.getCategory())
                 .expectedFiles(parseList(c.getExpectedFiles()))
                 .expectedKeywords(parseList(c.getExpectedKeywords()))
+                .history(parseList(c.getHistory()))
                 .unanswerable(c.getUnanswerable() != null && c.getUnanswerable() == 1)
                 .enabled(c.getEnabled() == null || c.getEnabled() == 1)
                 .remark(c.getRemark())

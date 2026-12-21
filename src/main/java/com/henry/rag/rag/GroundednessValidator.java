@@ -110,7 +110,14 @@ public class GroundednessValidator {
         if (llmEnabled && chatClient != null) {
             LlmOutcome outcome = verifyClaims(question, answer, refs);
             llmChecked = outcome.checked();
-            issues.addAll(outcome.issues());
+            for (GroundingIssue issue : outcome.issues()) {
+                // 模型偶尔把用户原问题当成「无依据结论」摘录出来，属于误报，直接丢弃
+                if (GroundingIssue.TYPE_CLAIM.equals(issue.getType())
+                        && isQuestionEcho(issue.getSentence(), question)) {
+                    continue;
+                }
+                issues.add(issue);
+            }
         }
 
         int numericCount = 0;
@@ -256,6 +263,21 @@ public class GroundednessValidator {
                     .build());
         }
         return issues;
+    }
+
+    /**
+     * 语义核查摘录的「无依据结论」是否只是用户原问题的回声（模型把问题当成结论摘录的误报）。
+     */
+    static boolean isQuestionEcho(String claim, String question) {
+        if (claim == null || claim.isBlank() || question == null || question.isBlank()) {
+            return false;
+        }
+        String c = claim.replaceAll("[\\s\\p{P}\\p{S}]", "");
+        String q = question.replaceAll("[\\s\\p{P}\\p{S}]", "");
+        if (c.length() < 4 || q.length() < 4) {
+            return false;
+        }
+        return q.contains(c) || c.contains(q);
     }
 
     private static boolean hasValidGapReason(String reason) {

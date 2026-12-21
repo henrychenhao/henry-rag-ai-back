@@ -35,4 +35,7 @@ public class RouteDecision {
 
     /** 降级说明（如 SQL 失败降级到向量检索） */
     private String fallbackNote;
+
+    /** 多轮指代改写后的独立问句（未改写时为 null） */
+    private String rewrittenQuery;
 }

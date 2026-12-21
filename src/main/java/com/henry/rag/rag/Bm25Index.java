@@ -120,19 +120,38 @@ public final class Bm25Index {
         if (queryTerms.isEmpty()) {
             return List.of();
         }
-        List<String> matched = new ArrayList<>();
+        // 查询词覆盖率按原始问句词项计算：原始词或其同义词命中文档词表即视为覆盖，
+        // 避免口语化提问（如「来晚了」→ 迟到）因字面不一致被覆盖率门槛拦掉
+        Set<String> postingTerms = postings.keySet();
+        int coveredQueryTerms = 0;
         for (String term : queryTerms) {
-            if (postings.containsKey(term)) {
-                matched.add(term);
+            if (SynonymExpander.anyMatches(postingTerms, term)) {
+                coveredQueryTerms++;
             }
         }
-        if (matched.isEmpty()) {
+        if (coveredQueryTerms == 0) {
             return List.of();
         }
-        double coverage = (double) matched.size() / queryTerms.size();
+        double coverage = (double) coveredQueryTerms / queryTerms.size();
         if (coverage < Math.max(0.0, minCoverage)) {
             return List.of();
         }
+        // 命中词项 = 原始查询词 + 同义词扩展词（去重），只取倒排表中实际存在的词
+        Set<String> matchedTerms = new LinkedHashSet<>();
+        for (String term : queryTerms) {
+            if (postingTerms.contains(term)) {
+                matchedTerms.add(term);
+            }
+        }
+        for (String synonym : SynonymExpander.expand(queryTerms)) {
+            if (postingTerms.contains(synonym)) {
+                matchedTerms.add(synonym);
+            }
+        }
+        if (matchedTerms.isEmpty()) {
+            return List.of();
+        }
+        List<String> matched = new ArrayList<>(matchedTerms);
         int n = ids.size();
         Map<Integer, Double> scores = new HashMap<>();
         Map<Integer, Integer> matchedCounts = new HashMap<>();
